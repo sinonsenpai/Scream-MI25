@@ -259,9 +259,19 @@ template <int T> __device__ void shexp_down_blocks(const ShexpDown& s, int bx0, 
 // int8 rounding dominates)
 __device__ __forceinline__ half2 h8_h2(uint32_t x) { return *reinterpret_cast<half2*>(&x); }
 __device__ __forceinline__ uint32_t h8_prmt(uint32_t a, uint32_t b, uint32_t c) {
+#if FNX_HIP
+    // PTX prmt, default mode, without the sign-replicate bit (every caller passes 0x5140 / 0x5342): byte i of the result is
+    // byte (c >> 4i) & 7 of {b:a}. Same bits as prmt; constants fold to byte shifts on gfx900.
+    const unsigned long long t = ((unsigned long long) b << 32) | a;
+    uint32_t d = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) d |= (uint32_t) ((t >> (8 * ((c >> (4 * i)) & 7))) & 0xffu) << (8 * i);
+    return d;
+#else
     uint32_t d;
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
     return d;
+#endif
 }
 // four weight codes as two exact half2 (bytes 0, 1 and 2, 3)
 __device__ __forceinline__ void h8_w(uint32_t x, half2& lo, half2& hi) {

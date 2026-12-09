@@ -59,7 +59,7 @@ template <typename T> struct Dev {
     }
 };
 
-uint16_t h16(float x) { return __half_as_ushort(__float2half(x)); }
+uint16_t h16(float x) { __half h = __float2half(x); uint16_t r; std::memcpy(&r, &h, 2); return r; }
 
 // ---- wmma: C = A B for one 16 x 16 x 16 tile, A and B in the layout LA / LB (ldm 24), stored row- or column-major
 constexpr int T1_LD = 24;
@@ -311,12 +311,19 @@ std::string selftest_card(int dev, std::string& covered) {
         std::string (*fn)();
     } const tests[] = {{"wmma", test_wmma}, {"expert tile", test_expert}, {"dense product", test_dense}, {"dp4a", test_dp4a}, {"recurrent step", test_gdn}};
     covered.clear();
+    std::string first_bad;
     for (const T& t : tests) {
+#if FNX_ARCH < 70
+        // gfx900 build on the P100 paths: the WMMA tile and the WMMA expert tile are never used (and trap on gfx9), skip them
+        if (!std::strcmp(t.name, "wmma") || !std::strcmp(t.name, "expert tile")) { std::fprintf(stderr, "fnx selftest card %d: %-15s SKIPPED (not used on FNX_ARCH<70)\n", dev, t.name); continue; }
+#endif
         const std::string bad = t.fn();
-        if (!bad.empty()) return bad;
         cudaGetLastError();
-        covered += (covered.empty() ? "" : ", ") + std::string(t.name);
+        std::fprintf(stderr, "fnx selftest card %d: %-15s %s\n", dev, t.name, bad.empty() ? "PASS" : ("FAIL: " + bad).c_str());
+        if (bad.empty()) covered += (covered.empty() ? "" : ", ") + std::string(t.name);
+        else if (first_bad.empty()) first_bad = bad;
     }
+    if (!first_bad.empty()) return first_bad;
     covered = "card " + std::to_string(dev) + ": " + covered + " against a scalar reference";
     return "";
 }

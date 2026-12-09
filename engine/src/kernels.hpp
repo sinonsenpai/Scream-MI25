@@ -299,6 +299,7 @@ struct RouteTail {
     // for the CPU; the others take slots as without the CPU path (list, and box: the copy engine's mailbox)
     int* cpu_list = nullptr;
     int cpu_share = 100;
+    int split = 0;                    // FNX_ROUTE_SPLIT (qwen4-dev): jobs of at most `split` rows (no expert cache only; 0: a job an expert)
 };
 void router_route(const uint16_t* W, const float* x, float* logits, int T, int* topi, float* topw, Job* jobs_gu, Job* jobs_dn,
                   int* njobs, void* st, const ExpertCache* ec = nullptr, int layer = -1, int* list = nullptr, const Q8S* sh_gu = nullptr,
@@ -354,6 +355,9 @@ void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njo
 bool p100_rows_on();
 void p100_f32_f16(const float* x, size_t n, uint16_t* out, void* st);
 void p100_moe_rows(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, void* st);
+// FNX_SH_IN=2 (qwen4-dev): the same (phase 0) with the shared expert's swiglu and down (sh_gu: the router launch's gate|up rows) into sh_out
+void p100_moe_rows_sh(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* out, void* st,
+                      const Q8S& sh_down, int sh_ffs, const float* sh_gu, float* sh_out, int sh_t);
 // T rows of [gate (ffs) | up (ffs)] -> silu(gate) * up as q8_1 rows of ffs (the shared expert)
 void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st);
 // the weighted sum of the expert rows, read by the ring in place of x when part is not null
@@ -374,6 +378,7 @@ struct Ring {
     void* next_ag;
     void* peer_in[NCARD] = {};   // every card's `in` (the one-hop sum reads each card's mailbox)
     bool onehop = false;         // NCARD > 2 and fp16 words: one hop for a window's sum (k_ring_a2a), the ring's 2 (NCARD - 1) hops otherwise
+    bool x1 = false;             // FNX_RING_X1=1 (two cards): the ring's window sums in one round trip, the same bits (k_ring_x1)
     // FNX_PEER (AMD, src/hip/peer.h): the one-hop sum pushed into the other cards' device memory instead of read from host mailboxes. pk: this card's mailbox
     // [2 sets][NCARD sources][MAXT * N / 2] tagged words (fine-grained device memory); peer_pk[d]: card d's
     void* pk = nullptr;

@@ -7,6 +7,11 @@
 // What the chunk leaves is the state a run of windows over the same rows leaves: K/V, recurrent states and
 // histories, the PLE history, the QSA keys, and with the draft layer attached its K/V and QSA keys too (the draft layer
 // over the chunk's final residuals in windows of MAXT rows).
+#include <unordered_map>
+#include <mutex>
+#include <unordered_set>
+#include <chrono>
+#include <algorithm>
 #include "p100_over.hpp"
 #include "pf_common.cuh"
 #include "engine.hpp"
@@ -747,6 +752,121 @@ __global__ void k_pfr_addend(float* __restrict__ x, const float* __restrict__ pa
 
 // the sum of x (C rows of N) over the cards on card g, one way round (each card's link is busy both ways already: it
 // sends to g + 1 while it takes from g - 1; measured, the other direction at once halves both)
+
+#ifdef FNX_HIP
+// gfx900 port: how the prompt path's expert stage is copied, chosen by FNX_STAGE_COPY (FNX_STAGE_COPY_FILE: a live override, re-read every 2 s):
+//   sdma (default): copy engine, as upstream   kick: copy engine with a no-op kernel before and after (cross-stream waits land on compute queues)
+//   kernel: GPU kernels copy from the pinned RAM pool (no copy engine)
+static __global__ void fnx_stage_nop() {}
+static __global__ void fnx_stage_k(const char* __restrict__ s, char* __restrict__ d, size_t n) {
+    const size_t i0 = (size_t) blockIdx.x * blockDim.x + threadIdx.x, st = (size_t) gridDim.x * blockDim.x;
+    if ((((uintptr_t) s | (uintptr_t) d | (uintptr_t) n) & 15) == 0) {
+        const uint4* a = (const uint4*) s; uint4* b = (uint4*) d; const size_t m = n / 16;
+        for (size_t i = i0; i < m; i += st) b[i] = a[i];
+    } else for (size_t i = i0; i < n; i += st) d[i] = s[i];
+}
+static int fnx_stage_blocks = 1024, fnx_stage_unroll = 1;
+static int fnx_stage_mode() {
+    // FNX_STAGE_COPY (default "batch 6"): sdma | kick | kernel N | batch N [U]. FNX_STAGE_COPY_FILE: a file whose first line overrides it, re-read every 2 s (live tuning)
+    static std::mutex mu; std::lock_guard<std::mutex> lk(mu);
+    static int mode = 0, shown = -1; static auto last = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last > std::chrono::seconds(2)) {
+        last = now;
+        char b[64] = {0};
+        const char* e = std::getenv("FNX_STAGE_COPY");
+        std::snprintf(b, sizeof b, "%s", e && *e ? e : "batch 6");
+        if (const char* fp = std::getenv("FNX_STAGE_COPY_FILE"))
+            if (FILE* fl = std::fopen(fp, "r")) { char t[64] = {0}; if (std::fgets(t, sizeof t, fl) && t[0] > ' ') std::snprintf(b, sizeof b, "%s", t); std::fclose(fl); }
+        mode = 0;
+        if (b[0] == 'k') mode = b[1] == 'i' ? 1 : 2; else if (b[0] == 'b') mode = 3;
+        int nb = 0, nu = 1;
+        fnx_stage_blocks = (((mode == 2 && std::sscanf(b, "kernel %d", &nb) == 1) || (mode == 3 && std::sscanf(b, "batch %d", &nb) == 1)) && nb > 0) ? nb : (mode == 3 ? 6 : 1024);
+        if (mode == 3) std::sscanf(b, "batch %*d %d", &nu);
+        fnx_stage_unroll = (nu == 2 || nu == 4 || nu == 8) ? nu : 1;
+        const int key = mode * 1000000 + fnx_stage_blocks * 10 + fnx_stage_unroll;
+        if (key != shown) { std::fprintf(stderr, "fnx gfx900: stage copies by %s (%d blocks, unroll %d)\n", mode == 1 ? "sdma + kick kernels" : mode == 2 ? "kernel" : mode == 3 ? "batched kernel" : "sdma", fnx_stage_blocks, fnx_stage_unroll); shown = key; }
+    }
+    return mode;
+}
+struct FnxCp { const char* s; char* d; size_t n; };
+// one launch copies a layer's whole stage list: the list comes from pinned host memory into shared memory once per block
+static __global__ void fnx_stage_bk(const FnxCp* __restrict__ t, int ne) {
+    extern __shared__ FnxCp sh[];
+    for (int e = threadIdx.x; e < ne; e += blockDim.x) sh[e] = t[e];
+    __syncthreads();
+    const size_t i0 = (size_t) blockIdx.x * blockDim.x + threadIdx.x, st = (size_t) gridDim.x * blockDim.x;
+    for (int e = 0; e < ne; ++e) {
+        const char* s = sh[e].s; char* d = sh[e].d; const size_t n = sh[e].n;
+        if ((((uintptr_t) s | (uintptr_t) d | (uintptr_t) n) & 15) == 0) {
+            const uint4* a = (const uint4*) s; uint4* b = (uint4*) d; const size_t m = n / 16;
+            for (size_t i = i0; i < m; i += st) b[i] = a[i];
+        } else for (size_t i = i0; i < n; i += st) d[i] = s[i];
+    }
+}
+// as fnx_stage_bk, U reads in flight per thread (PCIe reads are slow round trips: more in flight per block, fewer blocks needed)
+template <int U>
+static __global__ void fnx_stage_bku(const FnxCp* __restrict__ t, int ne) {
+    extern __shared__ FnxCp sh[];
+    for (int e = threadIdx.x; e < ne; e += blockDim.x) sh[e] = t[e];
+    __syncthreads();
+    const size_t i0 = (size_t) blockIdx.x * blockDim.x + threadIdx.x, st = (size_t) gridDim.x * blockDim.x;
+    for (int e = 0; e < ne; ++e) {
+        const char* s = sh[e].s; char* d = sh[e].d; const size_t n = sh[e].n;
+        if ((((uintptr_t) s | (uintptr_t) d | (uintptr_t) n) & 15) == 0) {
+            const uint4* a = (const uint4*) s; uint4* b = (uint4*) d; const size_t m = n / 16;
+            for (size_t i = i0; i < m; i += st * U) {
+                uint4 v[U];
+#pragma unroll
+                for (int k = 0; k < U; ++k) { const size_t j = i + (size_t) k * st; if (j < m) v[k] = a[j]; }
+#pragma unroll
+                for (int k = 0; k < U; ++k) { const size_t j = i + (size_t) k * st; if (j < m) b[j] = v[k]; }
+            }
+        } else for (size_t i = i0; i < n; i += st) d[i] = s[i];
+    }
+}
+template <class V>
+static void fnx_stage_batched(const V& cp, cudaStream_t s) {
+    constexpr int CH = 1024, RING = 4;
+    struct Buf { FnxCp* h[RING] = {}; size_t cap = 0; int k = 0; };
+    static std::mutex mu; static std::unordered_map<const void*, Buf> bufs;
+    std::lock_guard<std::mutex> lk(mu);
+    const size_t ne = cp.size();
+    if (!ne) return;
+    Buf& B = bufs[(const void*) &cp];
+    if (ne > B.cap) {
+        const size_t cap = ne + 256;
+        for (int r = 0; r < RING; ++r) ckc(cudaMallocHost((void**) &B.h[r], cap * sizeof(FnxCp)), "stage table");
+        B.cap = cap;
+    }
+    FnxCp* h = B.h[B.k]; B.k = (B.k + 1) % RING;
+    size_t i = 0;
+    for (const auto& c : cp) h[i++] = FnxCp{(const char*) c.src, (char*) c.dst, (size_t) c.n};
+    for (size_t o = 0; o < ne; o += CH) {
+        const int n = (int) std::min<size_t>(CH, ne - o);
+        const size_t shb = n * sizeof(FnxCp);
+        if (fnx_stage_unroll == 8) fnx_stage_bku<8><<<fnx_stage_blocks, 256, shb, s>>>(h + o, n);
+        else if (fnx_stage_unroll == 4) fnx_stage_bku<4><<<fnx_stage_blocks, 256, shb, s>>>(h + o, n);
+        else if (fnx_stage_unroll == 2) fnx_stage_bku<2><<<fnx_stage_blocks, 256, shb, s>>>(h + o, n);
+        else fnx_stage_bk<<<fnx_stage_blocks, 256, shb, s>>>(h + o, n);
+    }
+}
+template <class V>
+static void fnx_stage_copies(const V& cp, cudaStream_t s) {
+    const int mode = fnx_stage_mode();
+    if (mode == 3) { fnx_stage_batched(cp, s); return; }
+    if (mode == 2) {
+        for (const auto& c : cp)
+            if (c.n) { const size_t m = (c.n + 15) / 16; const unsigned g = (unsigned) std::min<size_t>((size_t) fnx_stage_blocks, (m + 255) / 256); fnx_stage_k<<<g, 256, 0, s>>>((const char*) c.src, (char*) c.dst, c.n); }
+        return;
+    }
+    if (mode == 1) fnx_stage_nop<<<1, 1, 0, s>>>();
+    for (const auto& c : cp) ckc(cudaMemcpyAsync(c.dst, c.src, c.n, cudaMemcpyDefault, s), "stage copy");
+    if (mode == 1) fnx_stage_nop<<<1, 1, 0, s>>>();
+}
+
+#endif  // FNX_HIP
+
 void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* err, cudaStream_t s, bool rs_only = false) {
     const unsigned seq = ++p.seq;
     if (m) k_pfr_addend<<<grid_for((size_t) C * N), 256, 0, s>>>(x, m->part, m->topw, m->logits, C, m->lat);
@@ -1695,7 +1815,12 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     auto stage_in = [&](int l) {
         each([&](int, CardBuf&, const CardW&, Pf& p) {
             ckc(cudaStreamWaitEvent(p.cs, p.ev_done[l & 1], 0), "stage wait");
+#if FNX_HIP
+            fnx_stage_copies(p.copies[l], p.cs);
+#else
             for (const Pf::Copy& c : p.copies[l]) ckc(cudaMemcpyAsync(c.dst, c.src, c.n, cudaMemcpyDefault, p.cs), "stage copy");
+#endif
+
             ckc(cudaEventRecord(p.ev_ready[l & 1], p.cs), "stage ready");
         });
     };
@@ -2006,6 +2131,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     }
                 });
                 each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
+                    pf_prof_mark(b, PF_FSUM);   // FNX_PROF: the FFN half's sum on its own
                     RingMoe m;
                     m.part = p.part;
                     m.topw = p.topw;
@@ -2229,6 +2355,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 }
             });
             each([&](int c, CardBuf& b, const CardW& w, Pf& p) {
+                pf_prof_mark(b, PF_FSUM);   // FNX_PROF: the FFN half's sum on its own (it was in "shared")
                 RingMoe m;
                 m.part = p.part;
                 m.topw = p.topw;

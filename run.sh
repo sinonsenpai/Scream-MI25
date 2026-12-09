@@ -31,12 +31,27 @@ PY=$STRATA/.venv/bin/python
 EXE=$("$PY" -c 'import json, sys; print(json.load(open(sys.argv[1]))["exe"])' "$CFG")
 [ -x "$EXE" ] || die "the engine $EXE (\"exe\" in $CFG) is missing"
 missing=$(ldd "$EXE" | grep "not found" || true)
-[ -z "$missing" ] || die "the engine cannot find: $missing; set LD_LIBRARY_PATH to the CUDA 12 libraries it was built with"
+[ -z "$missing" ] || die "the engine cannot find: $missing; set LD_LIBRARY_PATH to the runtime libraries it was built with"
 avail=$(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo 2>/dev/null || true)
-kind=$("$PY" -c 'import json, sys; c = json.load(open(sys.argv[1])); m = c.get("model_name", ""); print("qwen4" if c.get("family") == "qwen4" else "q4" if "q4_k_xl" in m else "edge0" if "edge0" in m else c["env"].get("FNX_PLE_RAM", "1"))' "$CFG")
+kind=$("$PY" -c '
+import json
+import sys
+
+cfg = json.load(open(sys.argv[1]))
+model = cfg.get("model_name", "")
+ple_ram = str(cfg.get("env", {}).get("FNX_PLE_RAM", "1"))
+if cfg.get("family") == "qwen4":
+    print("qwen4-file" if ple_ram == "0" else "qwen4")
+elif "q4_k_xl" in model:
+    print("q4")
+elif "edge0" in model:
+    print("edge0")
+else:
+    print(ple_ram)
+' "$CFG")
 # what the engine holds once loaded: Qwen4-35B-A3B, UD-Q4_K_XL, Edge0, the 64 GB mode (fill_profile.py --ram 64) or the default
-case $kind in qwen4) holds=40 ;; q4) holds=70 ;; edge0) holds=80 ;; 0) holds=46 ;; *) holds=85 ;; esac
-if [ -n "$avail" ] && [ "$avail" -lt $((holds - 5)) ]; then
+case $kind in qwen4) holds=40 ;; qwen4-file) holds="" ;; q4) holds=70 ;; edge0) holds=80 ;; 0) holds=46 ;; *) holds=85 ;; esac
+if [ -n "$holds" ] && [ -n "$avail" ] && [ "$avail" -lt $((holds - 5)) ]; then
   say "WARNING: $avail GiB of RAM available; the engine holds about $holds GiB once loaded"
 fi
 if command -v nvidia-smi >/dev/null; then

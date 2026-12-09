@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -51,6 +53,7 @@ void BatchLane::start(int lane_, const Sampling& s_, const std::mt19937_64& rng_
     shadow_q = Dist{};
     tried.assign(MAXT, 1.0);
     stood.assign(MAXT, CHAIN_PRIOR);
+    sfx_lane_begin(lane);   // FNX_SFX: this conversation's table from empty
     lk_tried.assign(MAXT, 1.0);
     lk_stood.assign(MAXT, LOOKUP_PRIOR);
     offered = accepted = 0;
@@ -83,6 +86,30 @@ BatchDecoder::BatchDecoder(Engine& e, int K, int lookup_k, std::vector<int> eos,
     horizon_ = (double) horizon;
     if (e_.warm_capture_ms > 0.0) capture_ms_ = e_.warm_capture_ms;   // FNX_PRECAP: the capture's measured cost, not the default
     trace_ = env_int("FNX_BATCH_TRACE", 0) != 0;
+    // FNX_BATCH_MIN_P=p (qwen4-dev): as FNX_DRAFT_MIN_P for one conversation, a lane's chain ends after a draft the layer gave less than p
+    if (const char* e = std::getenv("FNX_BATCH_MIN_P"); e && *e) {
+        min_p_ = std::atof(e);
+        if (!(min_p_ >= 0.0 && min_p_ < 1.0)) throw std::runtime_error("FNX_BATCH_MIN_P: 0 (off) to below 1");
+        if (min_p_ > 0.0) std::fprintf(stderr, "fnx: FNX_BATCH_MIN_P %.2f: batch chains end after a draft under that share\n", min_p_);
+    }
+    min_p_lanes_ = (int) env_int("FNX_BATCH_MIN_P_LANES", MAXT);   // the gate in windows of up to this many lanes
+    // FNX_BATCH_COST=round,row_lo,row_hi,call,chain,group[,knee] (qwen4-dev): the plan's window cost model fitted to the model and cards
+    if (const char* e = std::getenv("FNX_BATCH_COST"); e && *e) {
+        double v[7] = {cost_.round_ms, cost_.row_lo, cost_.row_hi, cost_.call_ms, cost_.chain_ms, cost_.group_ms, (double) cost_.knee};
+        const int n = std::sscanf(e, "%lf,%lf,%lf,%lf,%lf,%lf,%lf", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6]);
+        if (n < 6) throw std::runtime_error("FNX_BATCH_COST: round,row_lo,row_hi,call,chain,group[,knee] (ms; knee in rows)");
+        cost_.round_ms = v[0], cost_.row_lo = v[1], cost_.row_hi = v[2], cost_.call_ms = v[3], cost_.chain_ms = v[4], cost_.group_ms = v[5];
+        if (n >= 7) cost_.knee = (int) v[6];
+        std::fprintf(stderr, "fnx: FNX_BATCH_COST: round %.2f, rows %.2f / %.2f past %d, call %.2f, chain %.2f, group %.2f ms\n", cost_.round_ms,
+                     cost_.row_lo, cost_.row_hi, cost_.knee, cost_.call_ms, cost_.chain_ms, cost_.group_ms);
+    }
+}
+
+// the top candidate's softmax share among the draft layer's candidates (logit, token), highest first (Session::generate's last_p)
+double BatchDecoder::cand_share(const std::vector<std::pair<float, int>>& c) {
+    double sum = 0.0;
+    for (const auto& x : c) sum += std::exp((double) x.first - (double) c[0].first);
+    return sum > 0.0 ? 1.0 / sum : 1.0;
 }
 
 bool BatchDecoder::is_eos(int t) const { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); }
@@ -106,8 +133,10 @@ int BatchDecoder::draft_one(BatchLane& L, int T, bool from_main, int src_row, co
     const bool pen = pen_drafts_ && penalizes(L.s), samp = samp_drafts_ && L.s.temperature > 0.f;
     Engine::Penalties::Row row;
     if (pen) row = penalty_row(pen_seq, L.s);
-    int d = e_.draft(T, from_main, src_row, toks, pos0, pen ? &row : nullptr, samp);
+    int d = e_.draft(T, from_main, src_row, toks, pos0, pen ? &row : nullptr, samp || min_p_ > 0.0);
     ++last_calls;
+    last_share_ = 1.0;
+    if (min_p_ > 0.0 && !e_.last_draft_cands.empty()) last_share_ = cand_share(e_.last_draft_cands);
     q = Dist{};
     if (samp) {
         std::uniform_real_distribution<double> unif(0.0, 1.0);
@@ -264,13 +293,14 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
 void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0,
                               const std::vector<std::vector<int>>& got) {
     if (going.empty()) return;
+    mp_eff_ = (int) going.size() <= min_p_lanes_ ? min_p_ : 0.0;   // FNX_BATCH_MIN_P_LANES
     const bool mtp = mode_ == BatchDrafts::mtp;
     std::vector<std::vector<int>> look(going.size());
     std::vector<int> chain_room(going.size());
     std::vector<RowOffer> offers(going.size());
     for (size_t g = 0; g < going.size(); ++g) {
         BatchLane& L = *lanes[(size_t) going[g]];
-        look[g] = lookup_drafts(L.ctx, LK_, -1);
+        look[g] = sfx_on() ? sfx_lane_lookup(L.lane, L.ctx, LK_, -1) : lookup_drafts(L.ctx, LK_, -1);   // FNX_SFX: the lane's own table
         // a chain's draft j writes the draft layer's cell at the lane's position - 1 + j: within the pages the lane holds
         // (taking a page here could find the pool empty; the next window's own pages come before it runs). Either way
         // the window's rows take positions pos .. pos + drafts, inside the context (as Session::generate clamps them)
@@ -364,6 +394,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         L.qs.clear();
         L.qs.push_back(std::move(q1));
         for (int j = 1; j < k; ++j) {
+            if (mp_eff_ > 0.0 && last_share_ < mp_eff_) break;   // FNX_BATCH_MIN_P: the last draft was unsure
             if (pen_drafts_ && penalizes(L.s)) pen_seq.push_back(L.drafts.back());
             Dist q;
             L.drafts.push_back(draft_one(L, 1, false, j == 1 ? used - 1 : 0, {L.drafts.back()}, p + used - 1 + j, pen_seq, q));
@@ -409,7 +440,7 @@ void BatchDecoder::draft_batched(const std::vector<BatchLane*>& lanes, const std
             prow[g] = penalty_row(pen_seq[g], L.s);
             q.pen = &prow[g];
         }
-        q.cands = samp[g];
+        q.cands = samp[g] || min_p_ > 0.0;
         prev_row[g] = off + used[g] - 1;
         off += used[g];
     }
@@ -432,6 +463,8 @@ void BatchDecoder::draft_batched(const std::vector<BatchLane*>& lanes, const std
             continue;
         }
         k[g] = std::min(d, chain_room[g]);
+        if (mp_eff_ > 0.0 && k[g] > 1 && g < e_.last_lane_cands.size() && !e_.last_lane_cands[g].empty() && cand_share(e_.last_lane_cands[g]) < mp_eff_)
+            k[g] = 1;   // FNX_BATCH_MIN_P: d1 was unsure, no chain past it
         if (k[g] == 0) continue;
         ++L.chains;
         L.chain = true;
@@ -455,10 +488,11 @@ void BatchDecoder::draft_batched(const std::vector<BatchLane*>& lanes, const std
                 crow.push_back(penalty_row(pen_seq[g], L.s));
                 q.pen = &crow.back();
             }
-            q.cands = samp[g];
+            q.cands = samp[g] || min_p_ > 0.0;
             cr.push_back(std::move(q));
             who.push_back(g);
         }
+        if (cr.empty()) break;   // FNX_BATCH_MIN_P ended every chain early
         std::vector<int> dj = e_.draft_lanes(cr);
         ++last_calls;
         for (size_t n = 0; n < who.size(); ++n) {
@@ -474,6 +508,8 @@ void BatchDecoder::draft_batched(const std::vector<BatchLane*>& lanes, const std
             L.drafts.push_back(dj[n]);
             L.qs.push_back(std::move(q));
             prev_row[g] = (int) n;   // this lane's row in the window just run
+            if (mp_eff_ > 0.0 && n < e_.last_lane_cands.size() && !e_.last_lane_cands[n].empty() && cand_share(e_.last_lane_cands[n]) < mp_eff_)
+                k[g] = j + 1;   // FNX_BATCH_MIN_P: this draft was unsure, the chain ends with it
         }
     }
 }

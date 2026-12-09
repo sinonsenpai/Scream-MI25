@@ -148,12 +148,19 @@ void check_cards() {
         // the code objects in the binary: gfx1201 (R9700, RX 9070; run), gfx1200 (RX 9060) and gfx1100..1103 (RDNA3; not run on a multi-card PC): the card's gfx name, not a
         // compute capability. Any other card would find no kernels
         {
+#if FNX_ARCH < 70
+            const bool built = std::strncmp(prop.gcnArchName, "gfx900", 6) == 0 &&
+                               (prop.gcnArchName[6] == '\0' || prop.gcnArchName[6] == ':');
+            const char* supported = "gfx900";
+#else
             bool built = false;
             for (const char* a : {"gfx1201", "gfx1200", "gfx1100", "gfx1101", "gfx1102", "gfx1103"})
                 if (std::strncmp(prop.gcnArchName, a, 7) == 0) built = true;
+            const char* supported = "gfx1201, gfx1200 and gfx1100..gfx1103";
+#endif
             if (!built)
                 throw std::runtime_error("card " + std::to_string(dev) + " (" + prop.name + ") is " + prop.gcnArchName +
-                                         " and this build has kernels for gfx1201, gfx1200 and gfx1100..gfx1103 only");
+                                         " and this build has kernels for " + supported + " only");
         }
         (void) FNX_ARCH;
 #else

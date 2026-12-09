@@ -549,6 +549,10 @@ __global__ void k_job_v7(JobArgs a) {
 template <int TY>
 void jobv_launch(const JobArgs& a, int njobs_cap, int mode, cudaStream_t s) {
     static_assert(kJobVSmem<TY, 128> <= 48 * 1024, "p100 moe: shared memory past Pascal's limit");
+    if (mode == 8) {   // jobv8: k_job_v7 only where mode 4's tile of 256 lanes does not fit (Q5_K), else mode 4
+        if constexpr (kJobVSmem<TY, 256> > 48 * 1024 && TY != 22 && kJobV7Smem<TY> <= 48 * 1024) mode = 7;
+        else mode = 4;
+    }
     if (mode == 7) {   // jobv7: IQ2_S and where the two buffers do not fit, mode 4
         if constexpr (TY != 22 && kJobV7Smem<TY> <= 48 * 1024) {
             k_job_v7<TY><<<dim3(unsigned((a.N + k4NB - 1) / k4NB), njobs_cap * ((PF_JOB + 2 * k4TB - 1) / (2 * k4TB))), 256, kJobV7Smem<TY>, s>>>(a);
@@ -615,6 +619,7 @@ void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
     a.K = A.n_in;
     if (mode == 6) mode = A.n_in <= 640 ? 5 : 4;   // jobv6: down (K 320 a card) on mode 5's tiles, gate|up on mode 4
     if (mode == 7) mode = A.n_in <= 640 ? 5 : 7;   // jobv7: down as 6, gate|up on k_job_v7 (IQ2_S on mode 4)
+    if (mode == 8) mode = A.n_in <= 640 ? 5 : 8;   // jobv8: down as 6, gate|up as 6 except where 256 lanes do not fit (k_job_v7)
     a.fit = mode >= 3;   // jobv4: mode 4 is 3 with its loads ahead; jobv5: mode 5 its own kernel
 #define P100_JOB(TY) (mode > 0 ? jobv_launch<TY>(a, njobs_cap, mode, s) : job_launch<TY>(a, njobs_cap, s))
     switch (A.type) {
@@ -650,7 +655,7 @@ void p100_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int 
     static const int mode = [] {
         const char* e = std::getenv("FNX_PF_JOBV");
         const int m = e ? std::atoi(e) : 0;
-        if (m < 0 || m > 7) throw std::runtime_error("FNX_PF_JOBV: 0 (k_gemm4_job), 1 (fitted lanes), 2 (also 256 lanes a job), 3 (2, a short job on 1's lanes), 4 (3, the next step's loads ahead), 5 (tiles of 64 rows, two blocks an SM), 6 (down as 5, gate|up as 4) or 7 (down as 5, gate|up with two weight buffers and the words from the expert, IQ2_S as 4)");
+        if (m < 0 || m > 8) throw std::runtime_error("FNX_PF_JOBV: 0 (k_gemm4_job), 1 (fitted lanes), 2 (also 256 lanes a job), 3 (2, a short job on 1's lanes), 4 (3, the next step's loads ahead), 5 (tiles of 64 rows, two blocks an SM), 6 (down as 5, gate|up as 4) or 7 (down as 5, gate|up with two weight buffers and the words from the expert, IQ2_S as 4) or 8 (as 6, gate|up on 7's kernel where 6's 256 lanes do not fit)");
         if (m) std::fprintf(stderr, "fnx: FNX_PF_JOBV %d: the prompt path's expert kernel with fitted lanes\n", m);
         return m;
     }();

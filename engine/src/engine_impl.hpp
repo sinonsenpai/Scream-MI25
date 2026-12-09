@@ -230,7 +230,7 @@ void prof_mark(CardBuf& b, int kind);
 void prof_collect(int T);
 
 // FNX_PROF=1 on the prompt path
-enum PfKind { PF_HC, PF_QKVZ, PF_AB, PF_GDN, PF_OUT, PF_QKV, PF_IDX, PF_SEL, PF_ATT, PF_WO, PF_SUM, PF_ROUTER, PF_GU, PF_DOWN, PF_SHARED, PF_DRAFT, PF_END, PF_N };
+enum PfKind { PF_HC, PF_QKVZ, PF_AB, PF_GDN, PF_OUT, PF_QKV, PF_IDX, PF_SEL, PF_ATT, PF_WO, PF_SUM, PF_ROUTER, PF_GU, PF_DOWN, PF_SHARED, PF_DRAFT, PF_END, PF_FSUM, PF_N };
 void pf_prof_begin();
 void pf_prof_mark(CardBuf& b, int kind);
 void pf_prof_report(int rows);

@@ -2,7 +2,9 @@
 // that tie each flag to the request it is for. Plain C++ (tools/sfnx_input_test.cpp tests it without a GPU)
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -92,6 +94,19 @@ struct Input {
         if (wait && most == std::chrono::milliseconds::max()) cv.wait(lk, [&] { return !lines.empty() || eof; });
         else if (wait) cv.wait_for(lk, most, [&] { return !lines.empty() || eof; });
         if (lines.empty()) return false;
+        // FNX_ADMIT_SJF=1 (qwen4-dev): of the BGEN lines queued together at the front, the one with the fewest prompt tokens first
+        static const bool sjf = [] {
+            const char* e = std::getenv("FNX_ADMIT_SJF");
+            return e && std::atoi(e) != 0;
+        }();
+        if (sjf && lines.front().first.rfind("BGEN ", 0) == 0) {
+            size_t best = 0, best_n = (size_t) -1;
+            for (size_t i = 0; i < lines.size() && lines[i].first.rfind("BGEN ", 0) == 0; ++i) {
+                const size_t c = (size_t) std::count(lines[i].first.begin(), lines[i].first.end(), ',');
+                if (c < best_n) best = i, best_n = c;
+            }
+            if (best) std::rotate(lines.begin(), lines.begin() + (long) best, lines.begin() + (long) best + 1);
+        }
         line = std::move(lines.front().first);
         n = lines.front().second;
         lines.pop_front();

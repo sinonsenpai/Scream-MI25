@@ -1,0 +1,11 @@
+[Unit]
+Description=MI25 power limits (175 W card 03, 150 W card 08) and GPU fan speeds (fan3, fan5)
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/mi25-cooling.sh
+
+[Install]
+WantedBy=multi-user.target

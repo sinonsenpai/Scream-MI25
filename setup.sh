@@ -62,6 +62,7 @@
 #   --gpu A,B        the two P100 as nvidia-smi numbers them; default: the two there are, or with more the pair that hangs
 #                    from two CPUs with the least VRAM in use (only when the profile is written; it is kept afterwards)
 #   --check          only check and report
+# SCREAM_GFX900=1 selects the Qwen4 text-only HIP build for two gfx900 cards and its profile (docs/GFX900-MI25.md).
 # Environment: HF_TOKEN (sent to Hugging Face if set), CUDA, HOSTCXX (as for build.sh), JOBS (encoder build, default 6).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -147,6 +148,7 @@ DATA=$(abspath "$DATA")
 MODELS=$(abspath "${MODELS:-$DATA/models}")
 STRATA=$(abspath "${STRATA:-$DATA/strata-v0.2.9}")
 PREP=$DATA/prep
+GFX900=${SCREAM_GFX900:-0}
 EXE=$HERE/build/split/strata-split-2
 BUILD_CMD="bash build.sh"
 if [ "$RAM" = 32 ] || { [ "$RAM" = 64 ] && [ "$MODEL" = q4_k_xl ]; }; then   # the low-RAM engine
@@ -155,6 +157,16 @@ elif [ "$MODEL" = qwen4_35b ]; then   # Qwen4-35B-A3B's geometry is compiled in:
   EXE=$HERE/build-q35/split/strata-split-2; BUILD_CMD="MODEL=q35 bash build.sh"
 fi
 GG=$HERE/third_party/llama.cpp
+PROFILE_ARGS=()
+if [ "$GFX900" = 1 ]; then
+  [ "$MODEL" = qwen4_35b ] || die "SCREAM_GFX900=1 requires --model qwen4_35b"
+  PICTURES=0
+  GFX_BUILD=${BUILD:-$HERE/build-gfx900-q35}
+  EXE=$GFX_BUILD/strata-split-2
+  GG=${LLAMA_CPP:-$GFX_BUILD/llama-pin}
+  BUILD_CMD="MODEL=q35 bash hip-gfx900/build-gfx900.sh"
+  PROFILE_ARGS=(--template "$HERE/hip-gfx900/qwen4-35b-4k.template.json")
+fi
 declare -A URL=([$MMPROJ]=$ISTA/$MMPROJ [$QWEN4_MMPROJ]=${QWEN4%/*}/$QWEN4_MMPROJ)
 for f in "${IQ3_S[@]}"; do URL[$f]=$ISTA/IQ3_S/$f; done   # the shards sit in the IQ3_S folder at this revision (found by Kenzu)
 for f in "${Q4_K_XL[@]}"; do URL[$f]=$UNSLOTH/$f; done
@@ -178,7 +190,7 @@ gb() { awk -v b="$1" 'BEGIN {printf "%.1f GB", b / 1e9}'; }
 
 # ------------------------------------------------------------------ checks
 [ -x "$EXE" ] || die "no $EXE: run '$BUILD_CMD' first"
-[ -d "$GG/gguf-py/gguf" ] || die "no $GG/gguf-py: run 'bash build.sh' first (it fetches llama.cpp)"
+[ -d "$GG/gguf-py/gguf" ] || die "no $GG/gguf-py: run '$BUILD_CMD' first (it fetches llama.cpp)"
 for t in git curl sha256sum python3; do command -v $t >/dev/null || die "$t is needed"; done
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || die "Python 3.10 or newer is needed"
 if grep -qs '^STRATA_SPLIT_PF_JOB:[A-Z]*=64$' "$HERE/build/CMakeCache.txt"; then
@@ -198,7 +210,10 @@ pick_pair() {   # lines "index used numa" -> "i,j"
             print pair}'
 }
 GPU_LIST=0,1
-if [ -n "$GPU" ]; then
+if [ "$GFX900" = 1 ]; then
+  GPU_LIST=${GPU:-0,1}
+  say "gfx900 HIP devices: $GPU_LIST"
+elif [ -n "$GPU" ]; then
   GPU_LIST=$GPU
   ok "two Tesla P100: cards $GPU_LIST (--gpu)"
 elif command -v nvidia-smi >/dev/null; then
@@ -223,7 +238,9 @@ else
   say "WARNING: no nvidia-smi; the profile names cards 0,1"
 fi
 mem_gib=$(awk '/^MemTotal:/ {print int($2 / 1048576)}' /proc/meminfo)
-if [ "$MODEL" = qwen4_35b ] && [ "$mem_gib" -lt 60 ]; then
+if [ "$GFX900" = 1 ]; then
+  say "$mem_gib GiB of RAM detected; the gfx900 profile uses a file-backed lookup table"
+elif [ "$MODEL" = qwen4_35b ] && [ "$mem_gib" -lt 60 ]; then
   say "WARNING: $mem_gib GiB of RAM; Qwen4-35B-A3B's profile needs 64 GB (about 40 GiB once loaded)"
 elif [ "$MODEL" = qwen4_35b ]; then
   ok "$mem_gib GiB of RAM"
@@ -427,7 +444,7 @@ else
   [ "$NEXTN" = 1 ] && mtp=nextn
   python3 "$HERE/profile/fill_profile.py" --models "$MODELS" --mtp "$mtp" --tokenizer "$PREP/tokenizer" \
     ${vis[@]+"${vis[@]}"} ${coder[@]+"${coder[@]}"} --logs "$DATA/logs" --model "$MODEL" --route-prior "$PRIOR" --ram "$RAM" \
-    --gpu "$GPU_LIST" --exe "$EXE" --out "$CFG"
+    --gpu "$GPU_LIST" --exe "$EXE" --out "$CFG" "${PROFILE_ARGS[@]}"
 fi
 
 if [ "$CHECK" = 1 ]; then

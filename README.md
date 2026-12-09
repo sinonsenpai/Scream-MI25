@@ -18,6 +18,10 @@
 
 </div>
 
+> **🟥 AMD branch (`gfx900-mi25`):** this fork runs Qwen4-35B-A3B on two **Radeon Instinct MI25** (Vega 10, gfx900)
+> through ROCm/HIP: 85 tok/s writing, 1,029 tok/s reading, 120K context. Build, setup and results:
+> [docs/GFX900-MI25.md](docs/GFX900-MI25.md). The rest of this README is upstream's, for the Tesla P100s.
+
 ## 🏁 Engines and models at a glance
 
 Every number is from one machine: two Tesla P100 16 GB, each on its own PCIe 3.0 x16 link. The figures are tok/s at

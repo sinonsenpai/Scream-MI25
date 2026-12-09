@@ -48,6 +48,7 @@
 #include "../src/env.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
+#include "ref_tokens.hpp"   // qwen4-dev: FNX_PPL_FILE
 
 namespace fnx { void model_loaded(Model& m); void put_report(); void vram_step(const char* what); }   // model.cpp
 
@@ -1126,6 +1127,56 @@ void check_test_prompt() {
 
 }  // namespace
 
+// FNX_PPL_FILE=TOKENS.bin (qwen4-dev, the perplexity gate): after the load, before the first request: the file's first FNX_PPL_PREFILL tokens
+// (default 16384) read through the prompt path, then the next FNX_PPL_SCORE (default 16384) in windows of FNX_PPL_W rows (default 16), each
+// row's next token scored teacher-forced: its log-probability from the whole vocabulary's logits (log-sum-exp in double). One line with the mean
+// negative log-likelihood and the perplexity; the lane is reset after it. Prompt-path changes reach the scored rows through the state they leave,
+// decode changes through the rows themselves
+static void ppl_run(fnx::Model& m, fnx::Engine& e, const char* path) {
+    const std::vector<int> ids = ref_tokens(path);
+    auto envl = [](const char* k, long d) {
+        const char* v = std::getenv(k);
+        return v && *v ? std::atol(v) : d;
+    };
+    const long P = envl("FNX_PPL_PREFILL", 16384), S = envl("FNX_PPL_SCORE", 16384), W = envl("FNX_PPL_W", 16);
+    if (P < 2 || S < 1 || W < 1 || W > fnx::MAXT || (size_t) (P + S) > ids.size())
+        throw std::runtime_error("FNX_PPL: prefill + score must fit the file's " + std::to_string(ids.size()) + " tokens, windows of 1.." +
+                                 std::to_string(fnx::MAXT));
+    const int vocab = m.cards[fnx::NCARD - 1].v1;
+    e.reset();
+    const auto t0 = std::chrono::steady_clock::now();
+    e.prefill(std::vector<int>(ids.begin(), ids.begin() + (P - 1)), ids[(size_t) (P - 1)]);   // the draft layer reads each row with the token after it
+    const auto t1 = std::chrono::steady_clock::now();
+    double nll = 0.0, worst = 0.0;
+    long n = 0, top1 = 0;
+    for (long j = P - 1; j < P - 1 + S; j += W) {
+        const int w = (int) std::min(W, P - 1 + S - j);
+        const std::vector<int> win(ids.begin() + j, ids.begin() + j + w);
+        e.window(win);
+        const std::vector<float> lg = e.last_logits(w);
+        for (int r = 0; r < w; ++r) {
+            const float* row = lg.data() + (size_t) r * vocab;
+            float mx = -INFINITY;
+            int am = 0;
+            for (int i = 0; i < vocab; ++i)
+                if (row[i] > mx) mx = row[i], am = i;
+            double sum = 0.0;
+            for (int i = 0; i < vocab; ++i) sum += std::exp((double) row[i] - mx);
+            const int target = ids[(size_t) (j + r + 1)];
+            const double l = (double) mx + std::log(sum) - (double) row[target];
+            nll += l;
+            worst = std::max(worst, l);
+            top1 += am == target;
+            ++n;
+        }
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+    std::fprintf(stderr, "fnx ppl: %s: %ld tokens read through the prompt path (%.1f s), %ld scored in windows of %ld (%.1f s): mean NLL %.6f, "
+                         "perplexity %.5f, top-1 %.4f, worst token NLL %.3f\n", path, P - 1, std::chrono::duration<double>(t1 - t0).count(), n, W,
+                 std::chrono::duration<double>(t2 - t1).count(), nll / n, std::exp(nll / n), (double) top1 / n, worst);
+    e.reset();
+}
+
 int main(int argc, char** argv) {
     Args a;
     try {
@@ -1189,6 +1240,7 @@ int main(int argc, char** argv) {
         if (fnx::NCARD > 3)
             std::fprintf(stderr, "sfnx: %d cards builds and passes the CPU checks but has not been validated on hardware "
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);
+        if (const char* pf = std::getenv("FNX_PPL_FILE")) ppl_run(*m, *e, pf);   // qwen4-dev: the perplexity gate
         say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) + " logit_bias=1" +
             (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");

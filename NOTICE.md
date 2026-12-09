@@ -10,6 +10,7 @@
 | `engine/data/coder_mask.txt` | the experts ISTA-DASLab's Coder release keeps, from its allocation list (Hugging Face `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF`), rewritten by our `scripts/coder_mask.py` | Apache-2.0, [third_party/ista-daslab/](third_party/ista-daslab/) |
 | `engine/p100_compat.h`, `engine/src/p100_*`, the changes to the other files | ours | MIT (ours) |
 | `CMakeLists.txt`, `build.sh`, `setup.sh`, `run.sh`, `scripts/`, `profile/`, `bench/`, `docs/`, `history/` | ours; `bench/bench.py` reads its texts from a Strata checkout at run time | MIT (ours) |
+| `hip-gfx900/`, `docs/GFX900-MI25.md`, the gfx900 changes in `engine/`, `setup.sh` and `run.sh` (branch `gfx900-mi25`) | the MI25 port: ours, with the Vega changes of Scream-GFX900 (github.com/bicktwister/Scream-GFX900, commit `165129c2`) and the Qwen4 decode switches of TK-P100 (github.com/JahadTK/TK-P100, branch `qwen4-2x`), both forks of this repository | MIT |
 | `engine-32g/` | ours: the low-RAM engine's four patches and `ssd.hpp` (the 32 GB and 64 GB modes), which `build.sh --32g` applies to a copy of `engine/` | MIT (ours) |
 
 [docs/PROVENANCE.md](docs/PROVENANCE.md) says for every file in `engine/` whether it is Strata's unchanged, Strata's

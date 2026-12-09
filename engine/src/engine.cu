@@ -31,6 +31,8 @@
 
 namespace fnx {
 
+// p100_moe_rows.cuh (FNX_ROWS_SWIGLU, qwen4-dev): the down rows with their activations made from the gate|up output; false when not taken
+bool p100_moe_rows_swiglu(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const float* gu, int ffs, float* out, void* st);
 
 // FNX_CVEC=file[:scale][,file[:scale]...] (the old engine's --control-vector-scaled), FNX_CVEC_LAYERS=first,last (its
 // --control-vector-layer-range, inclusive, within 1..NL-2: the last layer's write goes into the head's read), FNX_CVEC_MODE=
@@ -445,6 +447,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         // round trip instead of two; the sums differ in the last bits)
         const bool onehop = (NCARD > 2 || peer_on || env_int("FNX_ONEHOP", 1) == 2) && env_int("FNX_ONEHOP", 1) != 0 && !cb_[c]->ring.f32;
         cb_[c]->ring.onehop = cb_[c]->att_ring.onehop = onehop;
+        cb_[c]->ring.x1 = NCARD == 2 && !onehop && env_int("FNX_RING_X1", 0) != 0;   // the window sums only (not the attention merge)
+        if (c == 0 && cb_[c]->ring.x1) std::fprintf(stderr, "fnx: FNX_RING_X1: the window sums in one host round trip (the ring's bits)\n");
         for (int d = 0; d < NCARD; ++d) cb_[c]->ring.peer_pk[d] = cb_[d]->ring.pk;
         cb_[c]->ring.peer = onehop && cb_[c]->ring.pk != nullptr;
     }
@@ -1524,7 +1528,11 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
 namespace {
 __global__ void k_prof_stamp(unsigned long long* p) {
     unsigned long long t;
+#if FNX_HIP
+    t = wall_clock64();   // HIP: constant-rate wall clock (ticks, not ns; profiling only)
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     *p = t;
 }
 constexpr int PROF_CAP = 4096;
@@ -1608,11 +1616,16 @@ void pf_prof_report(int rows) {
     ck(cudaMemcpy(t.data(), p.dev, t.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost), "pf prof read");
     double sum[PF_N] = {}, all = 0;
     for (size_t i = 0; i + 1 < t.size(); ++i) {
+#ifdef FNX_HIP
+        static const double tick_ms = [] { int khz = 0; hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, 0); return khz > 0 ? 1.0 / khz : 1e-6; }();
+        const double ms = (double) (t[i + 1] - t[i]) * tick_ms;
+#else
         const double ms = (double) (t[i + 1] - t[i]) / 1e6;
+#endif
         sum[p.kinds[i]] += ms;
         all += ms;
     }
-    static const char* const names[PF_N] = {"hc", "qkvz", "ab", "gdn", "out", "qkv", "idx", "sel", "att", "wo", "sum", "router", "gu", "down", "shared", "draft", "end"};
+    static const char* const names[PF_N] = {"hc", "qkvz", "ab", "gdn", "out", "qkv", "idx", "sel", "att", "wo", "sum", "router", "gu", "down", "shared", "draft", "end", "fsum"};
     std::string line;
     char c[64];
     for (int q = 0; q < PF_N; ++q) {
@@ -1649,7 +1662,15 @@ void prof_collect(int T) {
     std::vector<unsigned long long> t(k.size());
     ck(cudaSetDevice(p.dev0), "set");
     ck(cudaMemcpy(t.data(), p.dev + (size_t) T * PROF_CAP, t.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost), "prof read");
-    for (size_t i = 0; i + 1 < k.size(); ++i) p.sum[T][k[i]] += (double) (t[i + 1] - t[i]) / 1e6;
+    // ticks a millisecond: CUDA's globaltimer counts ns; HIP's wall_clock64 runs at the card's wall clock rate (kHz)
+    static const double per_ms = [&] {
+#if FNX_HIP
+        int khz = 0;
+        if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, p.dev0) == hipSuccess && khz > 0) return (double) khz;
+#endif
+        return 1e6;
+    }();
+    for (size_t i = 0; i + 1 < k.size(); ++i) p.sum[T][k[i]] += (double) (t[i + 1] - t[i]) / per_ms;
     ++p.windows[T];
     if (++p.since < 100) return;
     p.since = 0;
@@ -1729,8 +1750,22 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     // the shared expert (rows P + t of part): its gate|up in the router's launch and its swiglu and down in the routed
     // gate|up's (Q4_K experts), else on the second stream (a fork and a join cost ~5 us more than the launches' blocks)
     // FNX_SH_IN=0 (q4x_patch.py): Q4_K layers take the row path like the others (the P100 row kernel knows Q4_K now)
-    static const bool sh_in_q4k = env_int("FNX_SH_IN", 1) != 0;
+    static const int sh_in_v = [] {
+        const int v = (int) env_int("FNX_SH_IN", 1);
+        if (v < 0 || v > 2) throw std::runtime_error("FNX_SH_IN: 0 (the second stream), 1 (Q4_K layers on k_moe_gu_q4k) or 2 (the rows path, no second stream)");
+        if (v == 2) std::fprintf(stderr, "fnx: FNX_SH_IN 2: the shared expert in the router's and the routed gate|up's launches (no second stream)\n");
+        return v;
+    }();
+    static const bool sh_in_q4k = sh_in_v == 1;
     const bool sh_in = sh_in_q4k && L.gu_e.type == T_Q4_K && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF;
+    // FNX_SH_IN=2 (qwen4-dev, fusion F1): the plain rows path only (no expert cache, no latent, no prefetch probe on the second stream)
+    // FNX_SH_IN_MAX_T: FNX_SH_IN=2 only in windows of up to this many rows (default 16, every window): a wide window's shared down rides
+    // longer in the gate|up launch than the second stream took beside the router (q26: fresh +2.6%, edit -0.3 to -0.5% on 2 cards)
+    static const int sh_in_max_t = (int) env_int("FNX_SH_IN_MAX_T", MAXT);
+    const bool sh_in2 = sh_in_v == 2 && T <= sh_in_max_t && !sh_in && L.sh_gu.s.q && L.sh_down.s.q && ffs % 32 == 0 && ffs <= SH_MAXF && ffs <= 512 && b.xh16 && !lat &&
+                        !cache_live() && !(prefetch_ && T >= prefetch_min_t_) &&
+                        (L.gu_e.type == T_Q4_K || L.gu_e.type == T_Q5_K || L.gu_e.type == T_Q6_KH || L.gu_e.type == T_Q5_1 || L.gu_e.type == T_Q8_0 ||
+                         L.gu_e.type == T_Q4_0);
     // FNX_RR_ORDER (idea 60): 0 the branch launched before the router; 1 forked before it but launched after it (the router's
     // blocks get the SMs first); 2 forked after the router's end
     static const int rr_order = [] {
@@ -1739,7 +1774,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         if (o) std::fprintf(stderr, "fnx: FNX_RR_ORDER %d: the shared expert's branch after the router%s\n", o, o == 1 ? "'s launch" : "");
         return o;
     }();
-    if (!sh_in && rr_order < 2) ck(cudaEventRecord(b.fork, b.st), "fork");
+    if (!sh_in && !sh_in2 && rr_order < 2) ck(cudaEventRecord(b.fork, b.st), "fork");
     const auto shared_branch = [&] {
         ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
         q8s_gemv(L.sh_gu.s, 2 * ffs, N, b.xq, b.sh_gu, 2 * ffs, T, b.st2);
@@ -1754,7 +1789,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         }
         ck(cudaEventRecord(b.join, b.st2), "join");
     };
-    if (!sh_in && rr_order == 0) shared_branch();
+    if (!sh_in && !sh_in2 && rr_order == 0) shared_branch();
     const int lyr = (int) (&L - w.L.data());
     // experts in RAM: the router's last block plans this window's slots (the prefetch probe scores the picks against
     // the slots as they were, so with it the plan runs after, in moe_cache)
@@ -1770,7 +1805,8 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     // and publish in one launch
     static const int fold = [] {
         const int f = (int) env_int("FNX_FOLD", 0);
-        if (f < 0 || f > 7) throw std::runtime_error("FNX_FOLD: a sum of 1 (split and publish in the router), 2 (f16 rows in the router), 4 (the guesses' plan and publish)");
+        if (f < 0 || f > 15) throw std::runtime_error("FNX_FOLD: a sum of 1 (split and publish in the router), 2 (f16 rows in the router), 4 (the guesses' plan and publish), "
+                                                       "8 (qwen4-dev: 2 without the expert cache too)");
         if (f) std::fprintf(stderr, "fnx: FNX_FOLD %d: a window's small launches folded into their neighbours\n", f);
         return f;
     }();
@@ -1805,18 +1841,32 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     if (b.ekeep && lyr >= 0 && lyr < NL) rt.keep = b.ekeep + (size_t) lyr * (NEXP / 32);   // FNX_EXPERT_MASK (maska_patch.py)
     if (cpu) rt.cpu = cpu_sp ? 2 : 1, rt.cpu_dev = p100_cpu_dev(b.cpux);
     if (cpu_sp) rt.cpu_list = b.cpu_list, rt.cpu_share = cpu_share_t;
+    // FNX_ROUTE_SPLIT=M (qwen4-dev; 2, 4 or 8): with no expert cache (and so none of the copy or CPU paths) the router makes jobs of at most M rows
+    // and the plain path's row kernels are launched for min(T, M) rows: a row kernel built for the window's 16 rows carried 16 rows' registers
+    // and loops for jobs of one or two (rows_bench.cu: gate|up 282 -> 195 us at 16 rows, the same bits)
+    static const int route_split = [] {
+        const int v = (int) env_int("FNX_ROUTE_SPLIT", 0);
+        if (v != 0 && v != 2 && v != 4 && v != 8) throw std::runtime_error("FNX_ROUTE_SPLIT: 0 (off), 2, 4 or 8 rows a job");
+        if (v) std::fprintf(stderr, "fnx: FNX_ROUTE_SPLIT %d: jobs of at most %d rows without an expert cache, the row kernels built for that many\n", v, v);
+        return v;
+    }();
+    if (route_split && !live && !over && !cpu && !lat && !sh_in && b.xh16) rt.split = route_split;
+    const int Tr = rt.split ? std::min(T, rt.split) : T;   // the plain path's row kernels' rows
     if (cpu_sp || (!cpu && over && dma && (fold & 1)))
         rt.box = p100_dma_box(b.dma), rt.dev = p100_dma_dev(b.dma), rt.gu_bytes = L.gu_e_stride, rt.dn_bytes = L.down_e_stride;
     // FNX_FOLD_ALL=1: FNX_FOLD 2 also when no expert is missing (every expert on the cards: the window does not take the
+    // FNX_FOLD 8 (qwen4-dev): every expert in VRAM (no cache, so not `over`): the row kernels' f16 rows from the router's blocks too, the same
+    // __float2half_rn of the same mixed rows as k_f32_f16_rows, a launch less a layer
+    if (!over && (fold & 8) && (fold & 2) && !lat && !sh_in && b.xh16) rt.xh = b.xh16;
     // overlap path, and ran p100_f32_f16 as a launch of its own every layer; the router's blocks write the same halves)
     static const bool fold_all = env_int("FNX_FOLD_ALL", 0) != 0;
     if ((over || (fold_all && b.xh16 && !sh_in)) && (fold & 2) && !lat) rt.xh = b.xh16;
     prof_mark(b, PK_ROUTER);
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
-                 lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, &rt);
+                 lyr, b.cache_list, (sh_in || sh_in2) ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, &rt);
     if (lat) lat_rows(b.jobs_gu, b.njobs, L.lat_lab, b.st);   // edge0_patch.py: gate|up reads row t * LAT_G + label
-    if (!sh_in && rr_order == 2) ck(cudaEventRecord(b.fork, b.st), "fork");
-    if (!sh_in && rr_order > 0) shared_branch();
+    if (!sh_in && !sh_in2 && rr_order == 2) ck(cudaEventRecord(b.fork, b.st), "fork");
+    if (!sh_in && !sh_in2 && rr_order > 0) shared_branch();
     if (const int l = lyr; l >= 0 && l < NL) {
         if (b.route_cnt) route_count(b.topi, P, b.route_cnt + (size_t) l * NEXP, b.st);
         if (b.route_trace) fnx::route_trace(b.topi, P, l, b.route_trace, b.route_trace_len, b.route_trace_cap, b.st);
@@ -1915,14 +1965,20 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     else if (b.xh16) {
         if (lat) lat_in();
         else if (!rt.xh) p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
-        p100_moe_rows(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, b.st);
+        if (sh_in2)
+            p100_moe_rows_sh(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, Tr, gx, b.gu, b.st, L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N, T);
+        else p100_moe_rows(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, Tr, gx, b.gu, b.st);
     } else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
     if (!over) prof_mark(b, PK_DOWN);
     if (over) {
     } else if (b.xh16 && !sh_in) {
+        // FNX_ROWS_SWIGLU (qwen4-dev): the down row kernel makes its activations from b.gu (swiglu_h16 folded in), when its staged form applies
+        if (!lat && p100_moe_rows_swiglu(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, Tr, b.gu, ffs, b.part, b.st)) {
+        } else {
         if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, nullptr, b.st);
         else swiglu_h16(b.gu, ffs, P, b.h16, b.st);
-        p100_moe_rows(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, b.st);
+        p100_moe_rows(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, Tr, b.h16, b.part, b.st);
+        }
     } else moe_down(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, b.gu, b.part, b.st);
     if (lat) {   // edge0_patch.py: the routed rows by group into z, then U (this card's ff part: the ring sums the cards)
         lat_z(b.part, b.topi, b.topw, L.lat_lab, L.lat_esc, T, b.lz, b.st);
@@ -1936,7 +1992,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         }
     }
     prof_mark(b, PK_JOIN);
-    if (!sh_in) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
+    if (!sh_in && !sh_in2) ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
     // FNX_PREFETCH: this layer's experts done with, the next layer's guessed ones take slots and the copier copies them while its
     // attention half runs (a layer that takes the same path: its window waits for them before its first phase)
     if (prefetch_ && T >= prefetch_min_t_ && over && dma && !sh_in && lyr + 1 < NL && (!sh_in_q4k || w.L[(size_t) lyr + 1].gu_e.type != T_Q4_K)) {

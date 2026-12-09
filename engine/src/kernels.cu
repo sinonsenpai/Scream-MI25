@@ -962,6 +962,13 @@ __global__ void k_ring(Ring r, float* x, int T, const unsigned* tagp, int call, 
             const int t = e / len, i = e % len;
             const float2 a = take(slot(in, RSTEPS - 1, t, i), tag);
             const float2 v = add2(a, ring_x2(x, m, T, t, lo + i));
+#if FNX_RING_OWNX && FNX_NCARD == 2
+            if constexpr (!F32) {   // FNX_RING_OWNX: this card's finished chunk straight into x, rounded as rput/rtake round it
+                const float2 f = __half22float2(__floats2half2_rn(v.x, v.y));
+                x[2 * ((size_t) t * NP + lo + i)] = f.x;
+                x[2 * ((size_t) t * NP + lo + i) + 1] = f.y;
+            } else
+#endif
             put(ag + ((size_t) t * NP + lo + i) * W, v, tag);
             put(nag + ((size_t) t * NP + lo + i) * W, v, tag);
         }
@@ -975,12 +982,77 @@ __global__ void k_ring(Ring r, float* x, int T, const unsigned* tagp, int call, 
         }
     }
     // everything: written back into x
+#if FNX_RING_OWNX && FNX_NCARD == 2
+    const int own = (g + 1) % NCARD, olo = clo(own), ohi = chi(own);
+#endif
     for (int e = tid; e < T * NP; e += n) {
+#if FNX_RING_OWNX && FNX_NCARD == 2
+        if (const int col = e % NP; !F32 && col >= olo && col < ohi) continue;   // already in x
+#endif
         const float2 v = take(ag + (size_t) e * W, tag);
         x[2 * e] = v.x;
         x[2 * e + 1] = v.y;
     }
 }
+
+// FNX_RING_X1=1 (two cards, fp16 ring, a window of at most MAXT rows): the ring's own sums in one host round trip instead of two. The
+// ring sends chunk c's addend from card c as fp16 and card c + 1 adds its fp32 addend to it, rounds to fp16 and sends that back:
+// v = fp16(fp32(fp16(x_c)) + x_c+1). Here each card writes, for chunk g (its own), its fp16-rounded addend as one tagged word, and
+// for chunk g + 1 (which the ring has it finish) its fp32 addend as two tagged words, into the other card's `ag` (2 words a pair,
+// N words a row); then each card reads the other's words and forms the same v from the same two operands, so both cards hold the
+// ring's bits. 12 bytes a pair on the wire against the ring's 16, and one cross-card wait instead of two
+#if FNX_NCARD == 2
+__global__ void k_ring_x1(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m) {
+    // mailbox row (N words): [fp16 words of the chunk the writer sends: NP / 2 | fp32 pairs of the chunk the writer finishes: NP / 2 x 16 bytes].
+    // A warp's pairs lie in one chunk (NP / 2 is a multiple of 32), so it either sends fp16 and reads fp32 or the other way round, all coalesced
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int g = r.card, n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr int HP = NP / 2;
+    const size_t set = (size_t) (tag & 1) * r.rows * N;
+    unsigned long long* mine = (unsigned long long*) r.ag + set;         // the other card writes here
+    unsigned long long* theirs = (unsigned long long*) r.next_ag + set;  // this card writes here
+    const unsigned long long tt = (unsigned long long) tag << 32;
+    for (int e = tid; e < T * NP; e += n) {
+        const int t = e / NP, p = e % NP, c = p >= HP ? 1 : 0, q = p - c * HP;
+        const float2 v = ring_x2(x, m, T, t, p);
+        unsigned long long* wrow = theirs + (size_t) t * N;
+        const unsigned long long* rrow = mine + (size_t) t * N;
+        float2 s;
+        if (c == g) {   // this card's chunk: send fp16(v); the other card's fp32 addend comes as one 16-byte word
+            rput(wrow + q, v, tag, r.err);
+            const float2 a = __half22float2(__floats2half2_rn(v.x, v.y));
+            const unsigned long long* rw = rrow + HP + 2 * q;
+            const long long t0 = clock64();
+            unsigned long long w0, w1;
+            for (;;) {
+#if FNX_HIP
+                w0 = *(const volatile unsigned long long*) rw;   // each word carries its own tag, so two loads are enough
+                w1 = *(const volatile unsigned long long*) (rw + 1);
+#else
+                asm volatile("ld.volatile.v2.u64 {%0, %1}, [%2];" : "=l"(w0), "=l"(w1) : "l"(rw) : "memory");
+#endif
+                if ((unsigned) (w0 >> 32) == tag && (unsigned) (w1 >> 32) == tag) break;
+                if (clock64() - t0 > 4000000000LL) { atomicOr(r.err, 1u); break; }
+            }
+            s = add2(a, make_float2(__uint_as_float((unsigned) w0), __uint_as_float((unsigned) w1)));
+        } else {        // the other card's chunk: send v as fp32 (one 16-byte word); add it to the other card's fp16 addend
+            if (!(isfinite(v.x) && isfinite(v.y))) atomicOr(r.err, 2u);
+#if FNX_HIP
+            *(volatile unsigned long long*) (wrow + HP + 2 * q) = (unsigned long long) __float_as_uint(v.x) | tt;
+            *(volatile unsigned long long*) (wrow + HP + 2 * q + 1) = (unsigned long long) __float_as_uint(v.y) | tt;
+#else
+            asm volatile("st.volatile.v2.u64 [%0], {%1, %2};" :: "l"(wrow + HP + 2 * q), "l"((unsigned long long) __float_as_uint(v.x) | tt),
+                         "l"((unsigned long long) __float_as_uint(v.y) | tt) : "memory");
+#endif
+            s = add2(rtake(rrow + q, tag, r.err), v);
+        }
+        if (!(fabsf(s.x) <= RING_MAX && fabsf(s.y) <= RING_MAX)) atomicOr(r.err, 2u);
+        const float2 o = __half22float2(__floats2half2_rn(s.x, s.y));
+        x[2 * e] = o.x;
+        x[2 * e + 1] = o.y;
+    }
+}
+#endif
 
 // The window sum in ONE hop (NCARD > 2, fp16 words): every card writes its addend of every (row, pair) once, as a tagged word, into its own host
 // mailbox ([2 sets][MAXT][NP] words, inside the ring's `in` buffer), then reads the other cards' words and adds all NCARD values in card order 0 ..
@@ -1284,6 +1356,13 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
         return u;
     }();
     a.up2 = up2;
+    // FNX_HC_UP8=1 (qwen4-dev): k_hc's up part on 8 lanes a column, a block's two shares at once (hc.cuh UP8; the same bits)
+    static const int up8 = [] {
+        const int u = (int) env_int("FNX_HC_UP8", 0);
+        if (u) std::fprintf(stderr, "fnx: FNX_HC_UP8 1: the hc read's up part on 8 lanes a column, a block's shares at once\n");
+        return u ? 1 : 0;
+    }();
+    a.up8 = up8;
     cudaStream_t s = (cudaStream_t) st;
     const bool one = T <= hc1_rows(), h16 = hc_f16();
     const int grid = hc_grid();
@@ -1687,7 +1766,17 @@ __global__ void k_ring_big(Ring r, float* x, int T, const unsigned* tagp, int ca
         for (int e = s0 + tid; e < s1; e += nt) {
             const int t = e / len, i = e % len;
             const __half2 v = rb_pack(add2(rb_load(slot(in, RSTEPS - 1, t, i)), ring_x2(x, m, T, t, lo + i)), r.err);
+#if FNX_RING_OWNX && FNX_NCARD == 2
+            // FNX_RING_OWNX (gfx900, 9 Dec 2026): this card's finished chunk straight into x (the same f16 -> f32 as
+            // k_ring_big_out's rb_load), not into its own host ag to be read back over the link: a third less traffic a card
+            {
+                const float2 f = __half22float2(v);
+                x[2 * ((size_t) t * NP + lo + i)] = f.x;
+                x[2 * ((size_t) t * NP + lo + i) + 1] = f.y;
+            }
+#else
             ag[(size_t) t * NP + lo + i] = v;
+#endif
             nag[(size_t) t * NP + lo + i] = v;
         }
         rb_signal(nfl + RSTEPS * RB_BLOCKS + b, tag);
@@ -1715,7 +1804,13 @@ __global__ void k_ring_big_out(Ring r, float* x, int T, const unsigned* tagp, in
     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
     const int set = tag & 1;
     const __half2* ag = reinterpret_cast<const __half2*>(r.ag) + set * (size_t) r.rows * NP;
+#if FNX_RING_OWNX && FNX_NCARD == 2
+    const int own = (r.card + 1) % NCARD, olo = clo(own), ohi = chi(own);   // k_ring_big wrote this card's chunk into x
+#endif
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < T * NP; e += gridDim.x * blockDim.x) {
+#if FNX_RING_OWNX && FNX_NCARD == 2
+        if (const int col = e % NP; col >= olo && col < ohi) continue;
+#endif
         const float2 v = rb_load(ag + e);
         x[2 * e] = v.x;
         x[2 * e + 1] = v.y;
@@ -1744,12 +1839,31 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
         static const int g = (int) env_int("FNX_RING_GRID", 0);
         if (g > 0) grid = std::min(g, (T * NP + 255) / 256);
     }
+#else
+    // FNX_RING_GRID=n (qwen4-dev, CUDA): a window sum on at least n blocks (as many as it has elements for) instead of at least 4: a small window's
+    // sum had 4 blocks, so each thread took several elements' host round trips in turn (p2p_xchg_bench: 2048 words on three cards 7.9 us on 4
+    // blocks, 5.4 on 8). Which thread takes an element changes, not its sums
+    if (T <= MAXT) {
+        static const int g = [] {
+            const int v = (int) env_int("FNX_RING_GRID", 0);
+            if (v) std::fprintf(stderr, "fnx: FNX_RING_GRID %d: window sums on at least %d blocks\n", v, v);
+            return v;
+        }();
+        if (g > 0) grid = std::max(grid, std::min(g, (T * NP + 255) / 256));
+    }
 #endif
     if (r.peer && T <= MAXT) {
         k_ring_a2a_push<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
         ck_launch("ring_sum (one hop, peer push)");
         return;
     }
+#if FNX_NCARD == 2
+    if (r.x1 && !r.f32 && T <= MAXT) {
+        k_ring_x1<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+        ck_launch("ring_sum (x1)");
+        return;
+    }
+#endif
     if (r.onehop && T <= MAXT) {
         k_ring_a2a<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
         ck_launch("ring_sum (one hop)");
@@ -2218,8 +2332,20 @@ void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* co
         }
         k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
     } else {
-        k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, y32, sq, nk, nv, vmap, C);
-        k_gdn_pf_norm<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, sq, y32, nk, nv, eps);
+        // FNX_PF_GDN_SPLIT=1 (qwen4-dev): k_gdn_pf_rec_s on twice the blocks, the warps' square sums in chw (the sub-chunk path's work buffer,
+        // gdn_prompt_work_floats(C, nv) >= C nv GDN_Q GDN_PF_GW floats)
+        static const bool split = [] {
+            const bool v = env_int("FNX_PF_GDN_SPLIT", 0) != 0;
+            if (v) std::fprintf(stderr, "fnx: FNX_PF_GDN_SPLIT 1: the prompt path's recurrent core on twice the blocks\n");
+            return v;
+        }();
+        if (split && gdn_prompt_work_floats(C, nv) >= (size_t) C * nv * GDN_Q * GDN_PF_GW) {
+            k_gdn_pf_rec_s<2, 16><<<nv * GDN_Q * 2, GDN_PF_THREADS / 2, 0, s>>>(xc, ab, dt, a, S, y32, chw, nk, nv, vmap, C);
+            k_gdn_pf_norm_w<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, chw, y32, nk, nv, eps);
+        } else {
+            k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, y32, sq, nk, nv, vmap, C);
+            k_gdn_pf_norm<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, sq, y32, nk, nv, eps);
+        }
     }
     ck_launch("gdn_prompt");
 }
@@ -2383,7 +2509,15 @@ void router_route(const uint16_t* W, const float* x, float* logits, int T, int* 
         if (q) std::fprintf(stderr, "fnx: FNX_RR_RQ4: the router's warps take 4 rows at every window size\n");
         return q;
     }();
-#define FNX_RR(t) do { if (rq4 && rr_rq<t>() != 4) k_router_route<t, 4><<<(NEXP + 1 + RR_THREADS / 32 / RR_WPR * 4 - 1) / (RR_THREADS / 32 / RR_WPR * 4) + su.blocks, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, tail, rr_fast); \
+    // FNX_RR_RQ1=1 (qwen4-dev): one row a warp pair (65 blocks of 4 rows instead of 33 of 8 at small windows): every row's sum as before (its
+    // chunks in order, the butterfly, half 0 + half 1), twice the blocks to hide the weights' latency (FNX_RR_TIMES: ~9 us to the tail of 20)
+    static const bool rq1 = [] {
+        const bool q = env_int("FNX_RR_RQ1", 0) != 0;
+        if (q) std::fprintf(stderr, "fnx: FNX_RR_RQ1: the router's warp pairs take 1 row each\n");
+        return q;
+    }();
+#define FNX_RR(t) do { if (rq1 && !rq4) k_router_route<t, 1><<<(NEXP + 1 + RR_THREADS / 32 / RR_WPR - 1) / (RR_THREADS / 32 / RR_WPR) + su.blocks, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, tail, rr_fast); \
+    else if (rq4 && rr_rq<t>() != 4) k_router_route<t, 4><<<(NEXP + 1 + RR_THREADS / 32 / RR_WPR * 4 - 1) / (RR_THREADS / 32 / RR_WPR * 4) + su.blocks, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, tail, rr_fast); \
     else k_router_route<t><<<(NEXP + 1 + rr_rows<t>() - 1) / rr_rows<t>() + su.blocks, RR_THREADS, 0, s>>>(W, x, logits, topi, topw, jobs_gu, jobs_dn, njobs, counter, ec ? *ec : none, layer, list, su, tail, rr_fast); } while (0)
     switch (T) {
         case 1: FNX_RR(1); break;
@@ -2679,6 +2813,19 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
     // for its one use, q/k/v (8192 rows and more): fewer kernels to compile
     if constexpr (SEG) {
         if (rows < 8192) throw std::runtime_error("q8s_gemv_segs: compiled for 8192 rows or more (q, k and v)");
+        // FNX_Q8S_SEG_TWO=1 (qwen4-dev): a wide window in two launches (8 rows, then the rest), as the plain path below
+        static const bool seg_two = [] {
+            const bool v = env_int("FNX_Q8S_SEG_TWO", 0) != 0;
+            if (v) std::fprintf(stderr, "fnx: FNX_Q8S_SEG_TWO 1: the segmented q8s of a wide window in two launches\n");
+            return v;
+        }();
+        if (seg_two && T >= FNX_Q8S_TWO_T) {
+            Q8Segs h = g;
+            for (int i = 0; i < Q8S_SEGS; ++i) h.out[i] += (size_t) 8 * g.stride[i];
+            q8s_run<SEG>(g, rows, cols, y, 8, st);
+            q8s_run<SEG>(h, rows, cols, (const char*) y + (size_t) 8 * (cols / 32) * sizeof(block_q8_1), T - 8, st);
+            return;
+        }
         if (T <= 6) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
         else q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
     } else {

@@ -1066,6 +1066,23 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
             if (bv[c * T + t] > bv[best * T + t]) best = c;
         out[t] = bi[best * T + t];
     }
+    // FNX_DET_LOG=1 (qwen4-dev): each verify window's rows as position, the row's input token, its argmax and the winning logit's bits, so two
+    // loads' logs show the first window where the numbers part, with or without a different token
+    static const bool det_log = env_flag("FNX_DET_LOG");
+    if (det_log) {
+        std::string s;
+        char c[48];
+        for (int t = 0; t < T; ++t) {
+            int best = 0;
+            for (int k = 1; k < NCARD; ++k)
+                if (bv[k * T + t] > bv[best * T + t]) best = k;
+            unsigned u;
+            std::memcpy(&u, &bv[best * T + t], 4);
+            std::snprintf(c, sizeof c, " %d>%d:%08x", tokens[(size_t) t], out[(size_t) t], u);
+            s += c;
+        }
+        std::fprintf(stderr, "fnx det: pos %d T %d%s\n", pos_, T, s.c_str());
+    }
     pending_ = tokens;
     last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     last_embed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();

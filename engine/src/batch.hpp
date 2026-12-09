@@ -80,6 +80,11 @@ private:
     void draft_batched(const std::vector<BatchLane*>& lanes, const std::vector<int>& going, const std::vector<int>& r0, const std::vector<std::vector<int>>& got,
                        const std::vector<std::vector<int>>& look, const std::vector<int>& plan, const std::vector<int>& chain_room);
     bool batched_draft_ = false;
+    double last_share_ = 1.0;   // FNX_BATCH_MIN_P: the last single-lane draft's share
+    static double cand_share(const std::vector<std::pair<float, int>>& c);
+    double mp_eff_ = 0.0;      // this window's gate (FNX_BATCH_MIN_P_LANES)
+    int min_p_lanes_ = MAXT;
+    double min_p_ = 0.0;   // FNX_BATCH_MIN_P (qwen4-dev): a chain stops after a draft the layer gave less than this
 };
 
 }  // namespace fnx

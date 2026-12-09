@@ -333,7 +333,11 @@ __device__ unsigned rr_tn;
 __device__ int rr_on;
 __device__ __forceinline__ unsigned long long rr_now() {
     unsigned long long t;
+#if FNX_HIP
+    t = wall_clock64();   // HIP: constant-rate wall clock (ticks, not ns; profiling only)
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     return t;
 }
 
@@ -516,6 +520,44 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const uint16_t* __r
     __syncthreads();
     // a first pick's job number from its warp's ballot and the warps' counts before it (split41: the numbers a loop over first[] gave)
     __shared__ int wcnt[RR_THREADS / 32];
+    __shared__ int nj;
+    if (rt.split > 0 && !ec.n_slots) {
+        // FNX_ROUTE_SPLIT (qwen4-dev): an expert's picks as jobs of at most M rows (its first M picks to arrive, the next M, ...), the experts'
+        // jobs numbered in the order of their first picks (a block scan of their job counts). Each row's sums do not depend on its job's other
+        // rows, so the row kernels give the same bits; they are launched for min(T, M) rows (the engine), the window's T no longer
+        const int M = rt.split;
+        __shared__ int rank_s[MAXT * TOPK];
+        if (e < P) rank_s[e] = atomicAdd(&slots[ex[e]], 1);
+        __syncthreads();
+        const int v = (e < P && first[e]) ? (slots[ex[e]] + M - 1) / M : 0;
+        int incl = v;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, incl, o);
+            if (lane >= o) incl += y;
+        }
+        if (lane == 31) wcnt[warp] = incl;
+        __syncthreads();
+        int before = 0;
+        for (int w = 0; w < warp; ++w) before += wcnt[w];
+        if (e < P && first[e]) jobof[ex[e]] = before + incl - v;
+        __syncthreads();
+        if (e < P) {
+            const int r = rank_s[e], j = jobof[ex[e]] + r / M, s = r % M;
+            gu[j].y[s] = e / TOPK;
+            gu[j].out[s] = dn[j].y[s] = dn[j].out[s] = e;
+            if (s == 0) {
+                gu[j].w = dn[j].w = ex[e];
+                gu[j].n = dn[j].n = min(M, slots[ex[e]] - r);
+            }
+        }
+        if (e == P) {
+            int n = 0;
+            for (int w = 0; w < RR_THREADS / 32; ++w) n += wcnt[w];
+            njobs[0] = nj = n;
+            *counter = 0u;
+        }
+    } else {
     {
         const bool fp = e < P && first[e];
         const unsigned b = __ballot_sync(0xffffffffu, fp);
@@ -536,15 +578,24 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const uint16_t* __r
     }
     __syncthreads();
     if (e < P && first[e]) gu[jobof[ex[e]]].n = dn[jobof[ex[e]]].n = slots[ex[e]];
-    __shared__ int nj;
     if (e == P) {
         int n = 0;
         for (int w = 0; w < RR_THREADS / 32; ++w) n += wcnt[w];
         njobs[0] = nj = n;
         *counter = 0u;
     }
+    }
     if (rr_t && e == 0) rr_tt[rr_tn & 4095u][3] = rr_now();
-    if (!ec.n_slots) return;
+    if (!ec.n_slots) {
+        if (rr_t && e == 0) {   // qwen4-dev: no expert cache (no plan, no publish): the launch's slot closed here, so FNX_RR_TIMES counts it
+            const unsigned n = rr_tn & 4095u;
+            rr_tt[n][4] = rr_tt[n][5] = rr_tt[n][3];
+            rr_tt[(n + 1) & 4095u][0] = ~0ull;
+            rr_tt[(n + 1) & 4095u][6] = rr_tt[(n + 1) & 4095u][7] = 0ull;
+            rr_tn = rr_tn + 1;
+        }
+        return;
+    }
     __syncthreads();
     if (warp == 0) cache_plan(gu, nj, layer, ec, list, rt.cpu, rt.cpu_list, rt.cpu_share);
     if (rr_t && e == 0) rr_tt[rr_tn & 4095u][4] = rr_now();

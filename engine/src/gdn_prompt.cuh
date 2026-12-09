@@ -152,6 +152,119 @@ __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __re
     for (int r = 0; r < GDN_PF_RP; ++r) st[(size_t) r * HS] = s[r];
 }
 
+// FNX_PF_GDN_SPLIT=1 (qwen4-dev): k_gdn_pf_rec's (value head, 32 columns) block as two blocks of 16 columns (128 threads, its warps 0-3 and
+// 4-7) staging 16 rows at a time: ~41 KB of shared memory a block kept an SM to one block, so two cards' 64 blocks on 56 SMs ran 8 of them a
+// second time (one P100: 7.9 -> 5.9 ms for 4096 rows of 16 heads). Each column's arithmetic is k_gdn_pf_rec's; each warp's square sum of a
+// row goes to sqw[t][lv][qq][warp] and k_gdn_pf_norm_w adds a group's eight in warp order as k_gdn_pf_rec's red loop does: the same bits.
+// Three cards' 44 blocks fit the SMs already (no gain there)
+constexpr int GDN_PF_GW = GDN_PF_THREADS / 32;
+template <int SPLIT, int TT>
+__global__ void __launch_bounds__(GDN_PF_THREADS / SPLIT) k_gdn_pf_rec_s(const float* __restrict__ xc, const float* __restrict__ ab,
+                                                                        const float* __restrict__ dt, const float* __restrict__ a,
+                                                                        float* __restrict__ S, float* __restrict__ y32, float* __restrict__ sqw,
+                                                                        int nk, int nv, const int* __restrict__ vmap, int C) {
+    constexpr int NT = GDN_PF_THREADS / SPLIT, QCS = GDN_QC / SPLIT;
+    const int lv = blockIdx.x / (GDN_Q * SPLIT), qq = (blockIdx.x / SPLIT) % GDN_Q, sp = blockIdx.x % SPLIT, kh = vmap[lv] & 255, tid = threadIdx.x;
+    const int ch = (2 * nk + nv) * HS;
+    __shared__ float xs[2][TT][GDN_PF_RP][GDN_PF_PARTS];
+    __shared__ float vs[TT][QCS];
+    __shared__ float os[TT][QCS];
+    __shared__ float gates[TT][2];
+    const int warp = tid >> 5, lane = tid & 31, cls = tid / GDN_PF_PARTS, part = tid % GDN_PF_PARTS, cl = sp * QCS + cls, col = qq * GDN_QC + cl;
+    const int wg = sp * (GDN_PF_GW / SPLIT) + warp;
+    float* st = S + (size_t) lv * HS * HS + (size_t) part * GDN_PF_RP * HS + col;
+    float s[GDN_PF_RP];
+#pragma unroll
+    for (int r = 0; r < GDN_PF_RP; ++r) s[r] = st[(size_t) r * HS];
+    const float scale = rsqrtf((float) HS);
+    for (int t0 = 0; t0 < C; t0 += TT) {
+        const int n = min(TT, C - t0);
+        __syncthreads();
+        for (int e = tid; e < n * HS; e += NT) {
+            const int tt = e / HS, i = e % HS;
+            const float* row = xc + (size_t) (t0 + tt) * ch;
+            xs[0][tt][i % GDN_PF_RP][i / GDN_PF_RP] = row[kh * HS + i];
+            xs[1][tt][i % GDN_PF_RP][i / GDN_PF_RP] = row[nk * HS + kh * HS + i];
+        }
+        for (int e = tid; e < n * QCS; e += NT) {
+            const int tt = e / QCS, j = e % QCS;
+            vs[tt][j] = xc[(size_t) (t0 + tt) * ch + 2 * nk * HS + lv * HS + qq * GDN_QC + sp * QCS + j];
+        }
+        if (tid < n) {
+            const float* abt = ab + (size_t) (t0 + tid) * 2 * nv;
+            const float x = abt[lv] + dt[lv];
+            gates[tid][0] = __expf((x > 20.0f ? x : log1pf(__expf(x))) * a[lv]);
+            gates[tid][1] = 1.0f / (1.0f + __expf(-abt[nv + lv]));
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int t = 0; t < n; ++t) {
+            const float gv = gates[t][0], bv = gates[t][1];
+            float kvd0 = 0.f, kvd1 = 0.f, kvd2 = 0.f, kvd3 = 0.f;
+#pragma unroll
+            for (int r = 0; r < GDN_PF_RP; r += 4) {
+                kvd0 += s[r] * xs[1][t][r][part];
+                kvd1 += s[r + 1] * xs[1][t][r + 1][part];
+                kvd2 += s[r + 2] * xs[1][t][r + 2][part];
+                kvd3 += s[r + 3] * xs[1][t][r + 3][part];
+            }
+            float kvd = (kvd0 + kvd1) + (kvd2 + kvd3);
+#pragma unroll
+            for (int o = 1; o < GDN_PF_PARTS; o <<= 1) kvd += __shfl_xor_sync(0xffffffffu, kvd, o);
+            const float delta = (vs[t][cls] - gv * kvd) * bv;
+            float at0 = 0.f, at1 = 0.f, at2 = 0.f, at3 = 0.f;
+#pragma unroll
+            for (int r = 0; r < GDN_PF_RP; r += 4) {
+                s[r] = gv * s[r] + xs[1][t][r][part] * delta;
+                s[r + 1] = gv * s[r + 1] + xs[1][t][r + 1][part] * delta;
+                s[r + 2] = gv * s[r + 2] + xs[1][t][r + 2][part] * delta;
+                s[r + 3] = gv * s[r + 3] + xs[1][t][r + 3][part] * delta;
+                at0 += s[r] * xs[0][t][r][part];
+                at1 += s[r + 1] * xs[0][t][r + 1][part];
+                at2 += s[r + 2] * xs[0][t][r + 2][part];
+                at3 += s[r + 3] * xs[0][t][r + 3][part];
+            }
+            float at = (at0 + at1) + (at2 + at3);
+#pragma unroll
+            for (int o = 1; o < GDN_PF_PARTS; o <<= 1) at += __shfl_xor_sync(0xffffffffu, at, o);
+            if (part == 0) os[t][cls] = at * scale;
+        }
+        __syncthreads();
+        for (int t = 0; t < n; ++t) {
+            const float v = part == 0 ? os[t][cls] : 0.f;
+            if (part == 0) y32[(size_t) (t0 + t) * nv * HS + lv * HS + col] = v;
+            const float ss = wsum(v * v);
+            if (lane == 0) sqw[(((size_t) (t0 + t) * nv + lv) * GDN_Q + qq) * GDN_PF_GW + wg] = ss;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < GDN_PF_RP; ++r) st[(size_t) r * HS] = s[r];
+}
+// k_gdn_pf_norm with each group's square sum made from its warps' sums in their order (k_gdn_pf_rec's red loop)
+__global__ void __launch_bounds__(HS) k_gdn_pf_norm_w(const float* __restrict__ qkvz, const float* __restrict__ nw, const float* __restrict__ sqw,
+                                                      float* __restrict__ y32, int nk, int nv, float eps) {
+    const int t = blockIdx.x, lv = blockIdx.y, c = threadIdx.x;
+    const int ch = (2 * nk + nv) * HS, row_stride = ch + nv * HS;
+    const float* w = sqw + ((size_t) t * nv + lv) * GDN_Q * GDN_PF_GW;
+    float sqv[GDN_Q];
+#pragma unroll
+    for (int q = 0; q < GDN_Q; ++q) {
+        float v = 0.f;
+#pragma unroll
+        for (int k = 0; k < GDN_PF_GW; ++k) v += w[q * GDN_PF_GW + k];
+        sqv[q] = v;
+    }
+    static_assert(GDN_Q == 4, "k_gdn_pf_norm's four partial sums");
+    const float ms = (sqv[0] + sqv[1] + sqv[2] + sqv[3]) / (float) HS;
+    float* y = y32 + (size_t) t * nv * HS + lv * HS + c;
+    const float z = qkvz[(size_t) t * row_stride + ch + lv * HS + c];
+#if FNX_27B
+    *y = *y * rsqrtf(ms + eps) * nw[c] * z / (1.0f + __expf(-z));
+#else
+    *y = *y * rsqrtf(ms + eps) * nw[c] / (1.0f + __expf(-z));
+#endif
+}
+
 // ---------------------------------------------------------------- the delta rule in sub-chunks (FNX_PF_GDN_CHUNK, default)
 // The same recurrence, S_i = g_i S_{i-1} + k_i u_i^T with u_i = b_i (v_i - g_i S_{i-1}^T k_i) and o_i = S_i^T q_i / sqrt(HS),
 // GCH rows at a time. Within a sub-chunk, with G_i the decay since its start (the product of g up to i, kept as a sum

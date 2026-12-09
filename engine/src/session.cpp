@@ -3,6 +3,7 @@
 #include "stop_iso.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cmath>
 #include <random>
 #include <chrono>
@@ -422,7 +423,139 @@ CacheStats Session::cache_stats() const {
 }
 
 // lookup_drafts with this session's LK, after the draft layer's d1
-std::vector<int> Session::lookup(const std::vector<int>& ctx, int d1, int* match) const { return lookup_drafts(ctx, LK_, d1, match); }
+// FNX_SFX=1 (qwen4-dev, 2026-12-07): prompt lookup from a hashed index of the conversation's 3-grams instead of a backwards scan, after
+// P100 Laboratory's FNX_SFX (github.com/Scriptery69/P100-Laboratory, MIT licence, patches/scream-qwen4-35b-a3b.patch) and SuffixDecoding
+// (arXiv 2411.04975). The current conversation only: no history across conversations, nothing written to disk. For the query (the
+// context's last 3 tokens) it tries the table's four most recent starts of that 3-gram whose next token agrees with d1 and keeps the one
+// with the longest match behind it; the drafts are fixed drafts under the same exact verify. The table's entries carry the request's
+// generation, so a new request starts on an empty table without clearing it. Off by default.
+namespace {
+struct SfxTable {
+    static constexpr int WAYS = 4, LOG2B = 20;   // 1M buckets x 4 ways x 8 bytes: 32 MB, made at the first request
+    std::vector<uint64_t> e;                     // generation << 32 | start position; an older generation's entry is empty
+    uint32_t gen = 0;
+    static uint64_t key(const int* t) {
+        uint64_t h = (uint64_t) (uint32_t) t[0] * 0x9E3779B97F4A7C15ull;
+        h ^= (uint64_t) (uint32_t) t[1] * 0xC2B2AE3D27D4EB4Full + (h << 6) + (h >> 2);
+        h ^= (uint64_t) (uint32_t) t[2] * 0x165667B19E3779F9ull + (h << 6) + (h >> 2);
+        return h ^ (h >> 29);
+    }
+    uint64_t* bucket(const int* t) { return &e[(size_t) ((key(t) & ((1ull << LOG2B) - 1)) * WAYS)]; }
+    void reset() {
+        if (e.empty()) e.assign((size_t) WAYS << LOG2B, 0);
+        if (++gen == 0) {   // the generations wrapped: clear once
+            std::fill(e.begin(), e.end(), 0);
+            gen = 1;
+        }
+    }
+    void add(const int* t, int at) {
+        uint64_t* b = bucket(t);
+        for (int i = WAYS - 1; i > 0; --i) b[i] = b[i - 1];
+        b[0] = (uint64_t) gen << 32 | (uint32_t) at;
+    }
+};
+struct Sfx {
+    bool on = false;
+    SfxTable t;
+    const std::vector<int>* ctx = nullptr;   // the conversation being indexed (generate's ctx)
+    size_t indexed = 0;                      // 3-grams indexed: starts 0 .. indexed - 1
+    long calls = 0, hits = 0;
+};
+Sfx& sfx() {
+    static Sfx x = [] {
+        Sfx s;
+        s.on = env_int("FNX_SFX", 0) != 0;
+        return s;
+    }();
+    return x;
+}
+void sfx_begin(const std::vector<int>& ctx) {
+    Sfx& x = sfx();
+    if (!x.on) return;
+    x.t.reset();
+    x.ctx = &ctx, x.indexed = 0;
+}
+std::vector<int> sfx_lookup(const std::vector<int>& ctx, int lk, int d1, int* match, int lmin) {
+    Sfx& x = sfx();
+    std::vector<int> r;
+    if (match) *match = -1;
+    if (lk == 0 || ctx.size() <= 3) return r;
+    ++x.calls;
+    if (x.ctx != &ctx) sfx_begin(ctx);
+    // the 3-grams with a token after them: starts 0 .. size - 4 (the last 3-gram is the query)
+    while (x.indexed + 4 <= ctx.size()) x.t.add(&ctx[x.indexed], (int) x.indexed), ++x.indexed;
+    const size_t n0 = ctx.size() - 3;
+    const uint64_t* b = x.t.bucket(&ctx[n0]);
+    size_t best_s = 0;
+    int best_m = 0;
+    for (int w = 0; w < SfxTable::WAYS; ++w) {
+        if ((uint32_t) (b[w] >> 32) != x.t.gen) break;
+        const size_t s = (size_t) (uint32_t) b[w];
+        if (s + 3 >= ctx.size() || !std::equal(ctx.begin() + s, ctx.begin() + s + 3, ctx.begin() + n0)) continue;
+        if (d1 >= 0 && ctx[s + 3] != d1) continue;
+        int m = 3;
+        while (m < lk && (size_t) (m - 3) < s && ctx[s - 1 - (m - 3)] == ctx[n0 - 1 - (m - 3)]) ++m;
+        if (m > best_m) best_s = s, best_m = m;
+    }
+    if (best_m > 0) {
+        const int k = std::min(lk, std::max(lmin, best_m));
+        r.assign(ctx.begin() + best_s + 3, ctx.begin() + std::min(ctx.size(), best_s + 3 + k));
+        if (match) *match = (int) best_s;
+        ++x.hits;
+    }
+    r.erase(std::find_if(r.begin(), r.end(), [](int t) { return t >= Engine::IMAGE_TOK; }), r.end());
+    return r;
+}
+// FNX_SFX in batch lanes: a table per lane slot (made on first use), restarted when the lane starts a conversation (a new generation)
+struct SfxLane {
+    SfxTable t;
+    size_t indexed = 0;
+};
+std::vector<SfxLane>& sfx_lanes() {
+    static std::vector<SfxLane> v;
+    return v;
+}
+}  // namespace
+
+bool sfx_on() { return sfx().on; }
+void sfx_lane_begin(int slot) {
+    if (!sfx().on || slot < 0) return;
+    auto& v = sfx_lanes();
+    if ((int) v.size() <= slot) v.resize((size_t) slot + 1);
+    v[(size_t) slot].t.reset();
+    v[(size_t) slot].indexed = 0;
+}
+std::vector<int> sfx_lane_lookup(int slot, const std::vector<int>& ctx, int lk, int d1) {
+    std::vector<int> r;
+    auto& v = sfx_lanes();
+    if (lk == 0 || ctx.size() <= 3 || slot < 0) return r;
+    if ((int) v.size() <= slot) sfx_lane_begin(slot);
+    SfxLane& L = v[(size_t) slot];
+    while (L.indexed + 4 <= ctx.size()) L.t.add(&ctx[L.indexed], (int) L.indexed), ++L.indexed;
+    const size_t n0 = ctx.size() - 3;
+    const uint64_t* b = L.t.bucket(&ctx[n0]);
+    size_t best_s = 0;
+    int best_m = 0;
+    for (int w = 0; w < SfxTable::WAYS; ++w) {
+        if ((uint32_t) (b[w] >> 32) != L.t.gen) break;
+        const size_t s = (size_t) (uint32_t) b[w];
+        if (s + 3 >= ctx.size() || !std::equal(ctx.begin() + s, ctx.begin() + s + 3, ctx.begin() + n0)) continue;
+        if (d1 >= 0 && ctx[s + 3] != d1) continue;
+        int m = 3;
+        while (m < lk && (size_t) (m - 3) < s && ctx[s - 1 - (m - 3)] == ctx[n0 - 1 - (m - 3)]) ++m;
+        if (m > best_m) best_s = s, best_m = m;
+    }
+    if (best_m > 0) {
+        const int k = std::min(lk, std::max(LOOKUP_MIN, best_m));
+        r.assign(ctx.begin() + best_s + 3, ctx.begin() + std::min(ctx.size(), best_s + 3 + k));
+    }
+    r.erase(std::find_if(r.begin(), r.end(), [](int t) { return t >= Engine::IMAGE_TOK; }), r.end());
+    return r;
+}
+
+std::vector<int> Session::lookup(const std::vector<int>& ctx, int d1, int* match) const {
+    return sfx().on ? sfx_lookup(ctx, LK_, d1, match, LOOKUP_MIN) : lookup_drafts(ctx, LK_, d1, match);   // FNX_SFX
+}
 
 // A window's cost grows with its rows (Q4: 8 rows ~20 ms, 16 ~34): in a run being copied (a code edit) the match is long
 // and the drafts are kept, a short match (new code) is mostly a coincidence
@@ -467,6 +600,16 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
     // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
+    // FNX_LOOKUP_FULL (qwen4-dev): a lookup round drafts the match's whole continuation, up to LK_, not only as far as the match reaches
+    // back (an edit right after a changed token has a short match behind it and a long run ahead): 1 always, 2 after a lookup round
+    // whose drafts all stood. Drafts only, the verify decides
+    static const int lookup_full = [] {
+        const int v = (int) env_int("FNX_LOOKUP_FULL", 0);
+        if (v < 0 || v > 2) throw std::runtime_error("FNX_LOOKUP_FULL: 0, 1 (always) or 2 (after a lookup round that all stood)");
+        if (v) std::fprintf(stderr, "fnx: FNX_LOOKUP_FULL %d: lookup drafts run the whole continuation\n", v);
+        return v;
+    }();
+    bool lookup_stood = false;   // FNX_LOOKUP_FULL 2: the last lookup round's drafts all stood
     const auto cost_env = [](const char* name, double dflt) {
         const char* v = std::getenv(name);
         return v ? std::atof(v) : dflt;
@@ -500,6 +643,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     const auto t0 = std::chrono::steady_clock::now();
     timing_ = &st;
     std::vector<int> ctx(prompt_);   // every token so far, the next window's first row last
+    sfx_begin(ctx);   // FNX_SFX: this request's context, on a table of a new generation
     int x = prompt_.back();
     std::vector<int> drafts;
     std::vector<Dist> qs;   // per draft, the distribution it was drawn from; empty: a fixed draft (lookup, argmax)
@@ -793,6 +937,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         ++st.rounds;
         st.drafts_offered += (long) drafts.size();
         st.drafts_accepted += used - 1;
+        if (!mtp_round && !drafts.empty()) lookup_stood = used - 1 == (int) drafts.size();   // FNX_LOOKUP_FULL 2
         ctx.insert(ctx.end(), o.begin(), o.begin() + used);
         x = o[used - 1];
         if (done) break;
@@ -870,6 +1015,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         int match = -1;
         drafts = lookup(ctx, d1, &match);
+        if (lookup_full && match >= 0 && !drafts.empty() && (lookup_full == 1 || lookup_stood)) {   // FNX_LOOKUP_FULL
+            for (size_t i = (size_t) match + LOOKUP_N + drafts.size(); (int) drafts.size() < LK_ && i < ctx.size() && ctx[i] < Engine::IMAGE_TOK; ++i)
+                drafts.push_back(ctx[i]);
+        }
         qs.assign(drafts.size(), Dist{});
         if (!drafts.empty()) {   // the tokens after d1 follow from it and the context: fixed
             ++st.lookup_rounds;
@@ -990,6 +1139,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     prompt_.clear();
     timing_ = nullptr;
     st.decode_ms = ms_since(t0);
+    if (sfx().on)   // FNX_SFX
+        std::fprintf(stderr, "fnx: suffix lookup (this conversation): %ld calls, %ld drafted\n", sfx().calls, sfx().hits);
     e_.noc_report();   // memo_patch.py
     return fin;
 }
