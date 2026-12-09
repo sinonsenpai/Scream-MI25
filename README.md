@@ -46,7 +46,7 @@ You need a ROCm that still supports gfx900 (see [What you need](#-what-you-need)
 ```bash
 source /path/to/your/rocm-gfx900/env.sh            # sets ROCM_PATH, PATH, LD_LIBRARY_PATH
 
-git clone https://github.com/sinonsenpai/Scream-P100.git Scream-MI25
+git clone https://github.com/sinonsenpai/Scream-MI25.git Scream-MI25
 cd Scream-MI25
 git clone --depth 1 --branch v0.2.9 https://github.com/Niko1221/Strata.git strata-v0.2.9
 export STRATA="$PWD/strata-v0.2.9"
