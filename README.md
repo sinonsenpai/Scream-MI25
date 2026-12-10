@@ -4,7 +4,7 @@
 
 **Qwen4-35B-A3B on two AMD Radeon Instinct MI25s (2017, Vega 10). Loud fans, fast tokens.**
 
-[![Qwen4-35B on two 2017 MI25s: 94 tok/s writing, 1,069 tok/s reading, 192k context](docs/gfx900-mi25-benchmark.png)](docs/GFX900-MI25.md)
+[![Qwen4-35B on two 2017 MI25s: 94 tok/s writing, 1,111 tok/s reading, 192k context](docs/gfx900-mi25-benchmark.png)](docs/GFX900-MI25.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![GPU: 2× Radeon Instinct MI25](https://img.shields.io/badge/GPU-2%C3%97%20Radeon%20Instinct%20MI25%2016%20GB-ed1c24?logo=amd&logoColor=white)
@@ -32,12 +32,12 @@ Two MI25s (175 W and 150 W caps), i7-6700K, 32 GB RAM, ROCm 7.2.4, Unsloth's UD-
 |---|---:|---:|
 | Writing (fresh) | **93.8 tok/s** | 7.1 |
 | Code and doc edits | **224 / 246 tok/s** | |
-| Reading a 38.8K-token prompt | **1,069 tok/s** | 20 |
-| Reading a 190K-token prompt | **970 tok/s** | |
-| Writing after a 38.8K read | **80.7 tok/s** | |
+| Reading a 38.8K-token prompt | **1,111 tok/s** | 20 |
+| Reading a 190K-token prompt | **996 tok/s** | |
+| Writing after a 38.8K read | **89.4 tok/s** | |
 
 Quality: 17/18 on an 18-prompt suite (the miss is a right answer in a longer sentence) and 13/15 on a long-recall test
-up to 190K tokens (all three 190K cases right). Details, and every setting measured on the way: [docs/GFX900-MI25.md](docs/GFX900-MI25.md).
+up to 190K tokens (two of the three 190K cases right; the miss names the neighbouring item). Details, and every setting measured on the way: [docs/GFX900-MI25.md](docs/GFX900-MI25.md).
 
 ## 🚀 Quick start
 
@@ -80,7 +80,7 @@ The engine is Scream-P100's `strata-split-2`, which splits every layer of the mo
 - the two cards add their partial results through page-locked host memory, and each keeps its own half of every sum on
   the card (a third less PCIe traffic);
 - the hyper-connection kernel runs in 64 blocks, one per MI25 compute unit;
-- prompts are read in 2048-token chunks with f16 matrix products, which the MI25 runs up to twice as fast as f32;
+- prompts are read in 4096-token chunks with f16 matrix products, which the MI25 runs up to twice as fast as f32;
 - the context is 196,608 tokens with int8 K/V; writing uses Qwen's MTP draft layer plus n-gram lookup drafts.
 
 The [full guide](docs/GFX900-MI25.md) lists each setting, what it gained, and what was tried and dropped.
