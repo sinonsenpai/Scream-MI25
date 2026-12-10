@@ -5,6 +5,7 @@
   "port": 8098,
   "gpu": "0,1",
   "drafting": "mtp",
+  "idle_unload_s": 1800,
   "lib_dirs": [],
   "exe": "{{EXE}}",
   "cwd": "{{RELEASE}}/engine",

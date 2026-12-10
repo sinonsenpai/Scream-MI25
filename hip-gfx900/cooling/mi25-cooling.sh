@@ -7,7 +7,7 @@
 # card 03 held 59 C edge, card 08 65 C. Edit the values below when the cooling changes.
 
 # card PCI address -> power limit in watts (0-260; 260 is the card's own default)
-declare -A CAP=( [0000:03:00.0]=175 [0000:08:00.0]=150 )
+declare -A CAP=( [0000:03:00.0]=175 [0000:08:00.0]=165 )
 # nct6793 fan header -> fixed PWM, 0-255 (255 = 100%): fan3 cools card 03, fan5 cools card 08
 declare -A FAN=( [3]=140 [5]=175 )
 

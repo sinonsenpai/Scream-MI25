@@ -26,7 +26,7 @@ It is only built and tested for two MI25s (gfx900). For Tesla P100s and the othe
 
 ## 📊 Results
 
-Two MI25s (175 W and 150 W caps), i7-6700K, 32 GB RAM, ROCm 7.2.4, Unsloth's UD-Q4_K_XL, 196,608-token context:
+Two MI25s (175 W and 150 W caps; the second card runs at 165 W since 10 Dec, +1-3 %), i7-6700K, 32 GB RAM, ROCm 7.2.4, Unsloth's UD-Q4_K_XL, 196,608-token context:
 
 | | Scream MI25 | llama.cpp, same PC's CPU |
 |---|---:|---:|
