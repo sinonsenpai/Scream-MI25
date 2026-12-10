@@ -19,7 +19,7 @@
     "--max-context",
     "196608",
     "--spec",
-    "2",
+    "3",
     "--lookup",
     "15",
     "--conversation-cache-mib",
