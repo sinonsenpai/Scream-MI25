@@ -53,7 +53,19 @@ constexpr int q8s_x(int T, int R) {
 // activation rows at a time against the step's held weights; 0: all T rows' activations held, the weights row by row.
 // q8s_tc0: as it was before the choice (the kernels that are not k_q8s keep it)
 constexpr int q8s_tc0(int T, int R) { return ((T > 8 && R >= 2) || (R >= 4 && T > 4)) ? 4 : 0; }
+// FNX_Q8S_G9 (gfx900 MI25, 9 Dec 2026): windows of up to 8 rows one row a warp (kernels.cu's q8s_run and q8s_gemv_f32), the
+// activations 4 rows at a time at 3 and 4 rows. Scratchpad q8s/bench (6144 x 2048, split twin): 3 rows 85.7 -> 55 us, 1 row
+// 132 -> 66; 2048 x 2048, 3 rows 46.6 -> 28.7. The P100's choices kept VGPRs high (2 rows a warp: occupancy 3 of 10 waves).
+// Every row's sum takes the same steps in the same order: the same bits
+#ifndef FNX_Q8S_G9
+#define FNX_Q8S_G9 0
+#endif
+constexpr bool q8s_g9(int T) { return FNX_Q8S_G9 && T <= 8; }
+// the launch's choice (v2): up to 4 rows at any size; 5 to 8 only under 16384 rows (the head, 131072 x 2048: 8 rows 1241 -> 1541 us
+// with one row a warp; 8192 x 2048 3 rows 108 -> 69, 5 rows 112 -> 75)
+inline bool q8s_g9_rows(int T, int rows) { return q8s_g9(T) && (T <= 4 || rows < 16384); }
 constexpr int q8s_tc(int T, int R) {
+    if (FNX_Q8S_G9 && R == 1 && T <= 8) return (T == 3 || T == 4) ? 4 : 0;
     if (R == 4 && ((FNX_Q8S_TC8 >> T) & 1u)) return 8;
     if (R == 2 && ((FNX_Q8S_MANY2 >> T) & 1u)) return 4;
     return q8s_tc0(T, R);

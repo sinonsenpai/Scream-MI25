@@ -4,7 +4,7 @@
 
 **Qwen4-35B-A3B on two AMD Radeon Instinct MI25s (2017, Vega 10). Loud fans, fast tokens.**
 
-[![Qwen4-35B on two 2017 MI25s: 85 tok/s writing, 1,029 tok/s reading, 120k context](docs/gfx900-mi25-benchmark.png)](docs/GFX900-MI25.md)
+[![Qwen4-35B on two 2017 MI25s: 94 tok/s writing, 1,057 tok/s reading, 120k context](docs/gfx900-mi25-benchmark.png)](docs/GFX900-MI25.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![GPU: 2× Radeon Instinct MI25](https://img.shields.io/badge/GPU-2%C3%97%20Radeon%20Instinct%20MI25%2016%20GB-ed1c24?logo=amd&logoColor=white)
@@ -30,11 +30,11 @@ Two MI25s (175 W and 150 W caps), i7-6700K, 32 GB RAM, ROCm 7.2.4, Unsloth's UD-
 
 | | Scream MI25 | llama.cpp, same PC's CPU |
 |---|---:|---:|
-| Writing (fresh) | **85.0 tok/s** | 7.1 |
-| Code and doc edits | **184 / 197 tok/s** | |
-| Reading a 38.8K-token prompt | **1,029 tok/s** | 20 |
+| Writing (fresh) | **93.8 tok/s** | 7.1 |
+| Code and doc edits | **224 / 246 tok/s** | |
+| Reading a 38.8K-token prompt | **1,057 tok/s** | 20 |
 | Reading a 120K-token prompt | **921 tok/s** | |
-| Writing after a 38.8K read | **76.7 tok/s** | |
+| Writing after a 38.8K read | **80.7 tok/s** | |
 
 Quality: 17/18 on an 18-prompt suite (the miss is a right answer in a longer sentence) and 10/12 on a long-recall test
 up to 120K tokens. Details, and every setting measured on the way: [docs/GFX900-MI25.md](docs/GFX900-MI25.md).

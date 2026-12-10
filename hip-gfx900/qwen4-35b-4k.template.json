@@ -49,6 +49,7 @@
     "FNX_PF_RING_SM": "1",
     "FNX_PF_ROWS": "2048",
     "FNX_PF_F16ACC": "1",
+    "FNX_PF_CONV": "3",
     "FNX_PF_SP": "0",
     "FNX_PLE_RAM": "0",
     "FNX_ROUTE_PRIOR": "0",

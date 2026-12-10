@@ -52,6 +52,9 @@ if [ "$q35" = 1 ]; then common+=(-DFNX_HC_NS=32); fi
 # two cards through host memory: each card's own finished half of a sum stays on the card (FNX_RING_OWNX, kernels.cu):
 # a third less ring traffic, the same bits; reading +10 %, writing +2-3 %, 9 Dec 2026
 common+=(-DFNX_RING_OWNX=1)
+# Qwen4-35B on the MI25: dense q8 projections one row a warp up to 8 rows (FNX_Q8S_G9, dense.cuh) and the router's chunk loop
+# rolled from 5 rows (FNX_RR_G9, moe.cuh): fewer VGPRs, no spills, the same bits; writing +10 %, edits +23-27 %, 10 Dec 2026
+if [ "$q35" = 1 ]; then common+=(-DFNX_Q8S_G9=1 -DFNX_RR_G9=1 -DFNX_RR_G9_T=5); fi
 common+=(${FNX_DEFS:-})   # extra -D flags for test builds, e.g. FNX_DEFS="-DFNX_HC_NS=28" (a later -D wins)
 hip_flags=(-x hip --offload-arch=gfx900 "${common[@]}"
   "-I$ggml/src/ggml-cuda" -DHIPBLAS_V2=1 -DFNX_PF_JOB=96 -Wno-unused-result

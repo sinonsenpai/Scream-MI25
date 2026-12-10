@@ -379,8 +379,16 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const uint16_t* __r
         for (int r = 0; r < RR_RQ; ++r)
 #pragma unroll
             for (int t = 0; t < T; ++t) acc[r][t] = 0.f;
-#pragma unroll
-        for (int i = 0; i < NC; ++i) {
+        // FNX_RR_G9 (gfx900, 9 Dec 2026): the chunk loop not unrolled - unrolled, every chunk's x loads for all T rows were held at
+        // once (VGPRs 125 at 3 rows, all 256 and scratch from 8 rows on). The same adds in the same order: the same bits
+#ifndef FNX_RR_G9
+#define FNX_RR_G9 0
+#endif
+// FNX_RR_G9_T: the rolled loop from this many rows on (1: every window)
+#ifndef FNX_RR_G9_T
+#define FNX_RR_G9_T 1
+#endif
+        auto chunk = [&](int i) {
             float4 wv[RR_RQ];
 #pragma unroll
             for (int r = 0; r < RR_RQ; ++r) {
@@ -393,6 +401,13 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const uint16_t* __r
 #pragma unroll
                 for (int r = 0; r < RR_RQ; ++r) acc[r][t] += wv[r].x * b.x + wv[r].y * b.y + wv[r].z * b.z + wv[r].w * b.w;
             }
+        };
+        if constexpr (FNX_RR_G9 && T >= FNX_RR_G9_T) {
+#pragma unroll 1
+            for (int i = 0; i < NC; ++i) chunk(i);
+        } else {
+#pragma unroll
+            for (int i = 0; i < NC; ++i) chunk(i);
         }
 #pragma unroll
         for (int r = 0; r < RR_RQ; ++r)

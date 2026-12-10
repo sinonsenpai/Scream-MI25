@@ -328,6 +328,7 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_q8s_ab(const Q8Segs g, int rows
                                                        const int8_t* __restrict__ tq, const float* __restrict__ td, const float* __restrict__ W,
                                                        const float* __restrict__ x, float* __restrict__ yf, int rf) {
     if ((int) blockIdx.x < rf) gemv4_block<T>(W, x, yf, rf, blockIdx.x);
+    else if constexpr (q8s_g9(T) && R == 1) q8s_block<T, R, SPLIT, false, 0, q8s_tc(T, R)>(g, rows, cols, y, tq, td, blockIdx.x - rf);
     else q8s_block<T, R, SPLIT, false>(g, rows, cols, y, tq, td, blockIdx.x - rf);
 }
 
@@ -2826,7 +2827,8 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
             q8s_run<SEG>(h, rows, cols, (const char*) y + (size_t) 8 * (cols / 32) * sizeof(block_q8_1), T - 8, st);
             return;
         }
-        if (T <= 6) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
+        if (q8s_g9_rows(T, rows)) q8s_launch<1, SEG>(g, rows, cols, yq, T, s);   // FNX_Q8S_G9 (dense.cuh)
+        else if (T <= 6 || FNX_Q8S_G9) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
         else q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
     } else {
 #if FNX_27B
@@ -2843,14 +2845,15 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
         // dense.cuh's choice (FNX_Q8S_R4_T, FNX_Q8S_TWO_T): a wide window in two launches, 8 rows and then the rest, each by this
         // same choice (each launch stays under its step of registers; a row's sum does not depend on the rows beside it)
         static_assert(FNX_Q8S_TWO_T > 8, "FNX_Q8S_TWO_T: the two launches are 8 rows and the rest");
-        if (rows >= 2048 && T >= FNX_Q8S_TWO_T) {
+        if (!FNX_Q8S_G9 && rows >= 2048 && T >= FNX_Q8S_TWO_T) {   // FNX_Q8S_G9: one launch (gfx900: 2 x 8 rows slower than 16 at 2 a warp)
             Q8Segs h = g;
             for (int i = 0; i < Q8S_SEGS; ++i) h.out[i] += (size_t) 8 * g.stride[i];
             q8s_run<SEG>(g, rows, cols, y, 8, st);
             q8s_run<SEG>(h, rows, cols, (const char*) y + (size_t) 8 * (cols / 32) * sizeof(block_q8_1), T - 8, st);
             return;
         }
-        if (rows >= 8192 && T >= FNX_Q8S_R4_T) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);
+        if (q8s_g9_rows(T, rows)) q8s_launch<1, SEG>(g, rows, cols, yq, T, s);   // FNX_Q8S_G9 (dense.cuh)
+        else if (!FNX_Q8S_G9 && rows >= 8192 && T >= FNX_Q8S_R4_T) q8s_launch<4, SEG>(g, rows, cols, yq, T, s);   // G9: 2 a warp (16384 x 2048, 12 rows 401 -> 260 us)
         else if (rows >= 2048) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
 #endif
         else if (rows >= 4096) q8s_launch<2, SEG>(g, rows, cols, yq, T, s);
@@ -2935,7 +2938,8 @@ void q8s_gemv_f32(const Q8S& w, int rows, int cols, const void* y, float* out, c
     else q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
 #else
     if (rows < 4096 || rows >= 8192) throw std::runtime_error("q8s_gemv_f32: compiled for 4096..8191 rows (qkvz)");
-    q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
+    if (q8s_g9(T)) q8s_ab_launch<1>(g, rows, cols, yq, W, x, yf, rf, T, s);   // FNX_Q8S_G9 (dense.cuh)
+    else q8s_ab_launch<2>(g, rows, cols, yq, W, x, yf, rf, T, s);
 #endif
     ck_launch("q8s_gemv_f32");
 }
