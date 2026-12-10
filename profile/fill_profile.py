@@ -12,8 +12,13 @@
              flash-next-q4_k_xl-512k.template.json (README, "Unsloth's UD-Q4_K_XL"; its 256k one with
              --template profile/flash-next-q4_k_xl-256k.template.json); edge0: Edge0's Edge0-145B-NVFP4,
              flash-next-edge0-512k.template.json (README, "Edge0-145B"); qwen4_35b: Unsloth's UD-Q4_K_XL of Qwen4-35B-A3B,
-             qwen4-35b-q4_k_xl-768k.template.json (docs/QWEN4-35B.md; its draft layer is in the GGUF, so --mtp is unused, and its
-             engine is build-q35/split/strata-split-2)
+             on q4e (engine-q4e/build/q4e) qwen4-35b-q4e-768k.template.json, or its -one template with --one-chat (docs/Q4E.md);
+             with --engine split qwen4-35b-q4_k_xl-768k.template.json and build-q35/split/strata-split-2 (docs/QWEN4-35B.md; its
+             draft layer is in the GGUF, so --mtp is unused)
+--engine     for qwen4_35b: q4e (default), our own engine (four chats at once, or one with --one-chat; docs/Q4E.md); split:
+             strata-split-2. The other models: split only (the default for them)
+--one-chat   with --engine q4e: one conversation at a time (qwen4-35b-q4e-768k-one.template.json: no extra slots, the read in
+             chunks of 4096; docs/Q4E.md, "One chat or four")
 --mtp        the MTP draft layer's runtime folder (dense.bin, dense.txt, experts.bin; README, "The MTP draft layer")
 --tokenizer  the tokenizer folder (vocab.json, merges.txt, chat_template.jinja ...; README, "The tokenizer folder")
 --vision-exe Strata's strata-vision; leave it out to run without pictures (the "vision" block and --vision go)
@@ -84,6 +89,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--models", required=True)
     ap.add_argument("--model", choices=sorted(MODELS), default="iq3_s")
+    ap.add_argument("--engine", choices=["split", "q4e"],
+                    help="q4e (the default for --model qwen4_35b), our own engine (engine-q4e/, bash engine-q4e/build.sh; "
+                         "docs/Q4E.md); split (the default for the other models): strata-split-2")
     ap.add_argument("--mtp", required=True)
     ap.add_argument("--tokenizer", required=True)
     ap.add_argument("--vision-exe")
@@ -108,6 +116,7 @@ def main():
     ap.add_argument("--coder", action="store_true", help="only the Coder release's experts (README, \"Coder\")")
     ap.add_argument("--fast", action="store_true",
                     help="the fast UD-Q4_K_XL: Coder mask, FNX_ROUTE_PRIOR=1.0, FNX_ONEHOP=2 (lossy; docs/GUIDE.md, \"Fast UD-Q4_K_XL\")")
+    ap.add_argument("--one-chat", action="store_true", help="with --engine q4e: one conversation at a time (reads faster)")
     ap.add_argument("--template", help="another template than the model's")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -138,6 +147,16 @@ def main():
     if len(cards) != 2 or not all(c.strip().isdigit() for c in cards) or cards[0].strip() == cards[1].strip():
         sys.exit("--gpu: two different card numbers, e.g. 0,1")
     template, files = MODELS[a.model]
+    if a.engine is None:   # Qwen4-35B-A3B on q4e unless --engine split
+        a.engine = "q4e" if a.model == "qwen4_35b" else "split"
+    if a.one_chat and a.engine != "q4e":
+        sys.exit("--one-chat: with --engine q4e only")
+    if a.engine == "q4e":   # Qwen4-35B-A3B on q4e: its own template and build (pictures: the same encoder, --vision)
+        if a.model != "qwen4_35b":
+            sys.exit("--engine q4e: only with --model qwen4_35b")
+        template = "qwen4-35b-q4e-768k-one.template.json" if a.one_chat else "qwen4-35b-q4e-768k.template.json"
+        if not a.exe:
+            a.exe = str(RELEASE / "engine-q4e" / "build" / "q4e")
     if a.model == "qwen4_35b":
         # measured with the 96 GB mode, both cards' experts in VRAM, no CPU path, the picture encoder on the CPU
         # (docs/QWEN4-35B.md)
@@ -245,8 +264,9 @@ def main():
     native =Path(cfg["args"][cfg["args"].index("--native") + 1])
     need = [str(native.with_name(f)) for f in files] + [
             cfg["args"][cfg["args"].index("--draft-vocab") + 1],
-            cfg["env"]["FNX_EXPERT_PROFILE"], cfg["tokenizer"] + "/vocab.json", cfg["tokenizer"] + "/chat_template.jinja",
-            cfg["exe"]]
+            cfg["tokenizer"] + "/vocab.json", cfg["tokenizer"] + "/chat_template.jinja", cfg["exe"]]
+    if "FNX_EXPERT_PROFILE" in cfg["env"]:   # not q4e's
+        need.append(cfg["env"]["FNX_EXPERT_PROFILE"])
     mtp = cfg["args"][cfg["args"].index("--mtp") + 1]
     if mtp != "nextn":   # Qwen4-35B-A3B's draft layer is the GGUF's own: no runtime folder
         need += [mtp + "/dense.bin", mtp + ("/experts-q4_0.bin" if cfg["env"].get("FNX_MTP_EXPERTS") == "q4_0" else "/experts.bin")]
@@ -266,7 +286,7 @@ def main():
         memory = "file-backed n-gram table"
     else:
         memory = f"{'64' if a.model == 'qwen4_35b' else a.ram} GB of RAM"
-    print(f"wrote {a.out} ({a.model}, FNX_ROUTE_PRIOR={cfg['env']['FNX_ROUTE_PRIOR']}, pictures {('on card ' + str(cfg['vision'].get('cuda_device', 0)) + ' while they come' if cfg['vision'].get('elastic') else 'on') if 'vision' in cfg else 'off'}, "
+    print(f"wrote {a.out} ({a.model}{', engine q4e' if a.engine == 'q4e' else ''}, FNX_ROUTE_PRIOR={cfg['env'].get('FNX_ROUTE_PRIOR', '-')}, pictures {('on card ' + str(cfg['vision'].get('cuda_device', 0)) + ' while they come' if cfg['vision'].get('elastic') else 'on') if 'vision' in cfg else 'off'}, "
           f"{memory}{f' (a RAM tier of at most {a.ssd_ram_gib:g} GiB a card)' if low else ''}"
           f"{', the Coder experts' if a.coder and not a.fast else ''}"
           f"{', FAST (lossy: Coder mask, λ 1.0, FNX_ONEHOP=2)' if a.fast else ''}"

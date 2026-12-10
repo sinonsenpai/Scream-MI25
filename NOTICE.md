@@ -12,6 +12,7 @@
 | `CMakeLists.txt`, `build.sh`, `setup.sh`, `run.sh`, `scripts/`, `profile/`, `bench/`, `docs/`, `history/` | ours; `bench/bench.py` reads its texts from a Strata checkout at run time | MIT (ours) |
 | `hip-gfx900/`, `docs/GFX900-MI25.md`, the gfx900 changes in `engine/`, `setup.sh` and `run.sh` (branch `gfx900-mi25`) | the MI25 port: ours, with the Vega changes of Scream-GFX900 (github.com/bicktwister/Scream-GFX900, commit `165129c2`) and the Qwen4 decode switches of TK-P100 (github.com/JahadTK/TK-P100, branch `qwen4-2x`), both forks of this repository | MIT |
 | `engine-32g/` | ours: the low-RAM engine's four patches and `ssd.hpp` (the 32 GB and 64 GB modes), which `build.sh --32g` applies to a copy of `engine/` | MIT (ours) |
+| `engine-q4e/` | ours, written from scratch: q4e, the engine for Qwen4-35B-A3B and several conversations at once (its CUDA kernels, GGUF reader and engine line protocol). It holds no Strata or sFNX code; the model's math follows llama.cpp's `src/models/qwen4exp.cpp`, written from its description | MIT (ours) |
 
 [docs/PROVENANCE.md](docs/PROVENANCE.md) says for every file in `engine/` whether it is Strata's unchanged, Strata's
 modified, or new, with its SHA-256. [docs/upstream-v0.2.10.diff](docs/upstream-v0.2.10.diff) is every change against
