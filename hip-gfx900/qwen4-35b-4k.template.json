@@ -17,7 +17,7 @@
     "--draft-vocab",
     "{{RELEASE}}/engine/data/draft_vocab_sl.bin",
     "--max-context",
-    "122880",
+    "196608",
     "--spec",
     "2",
     "--lookup",
